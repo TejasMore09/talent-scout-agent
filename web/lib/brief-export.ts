@@ -25,8 +25,19 @@ export function briefToMarkdown(detail: RunDetail): string {
     "",
     brief.summary,
     "",
-    `**Hiring outlook: ${brief.hiring_outlook.rating}.** ${brief.hiring_outlook.reason}`,
+    `**Hiring outlook: ${stats?.outlook.rating ?? brief.hiring_outlook.rating}.** ${brief.hiring_outlook.reason}`,
     "",
+  );
+  if (stats) {
+    lines.push(
+      `_Outlook basis (${stats.confidence.outlook} confidence${stats.outlook.limited_data ? ", limited data" : ""}): ${stats.outlook.basis}_`,
+      "",
+    );
+  }
+  if (detail.fetch_log.some((attempt) => attempt.scope === "country")) {
+    lines.push("> Country-wide postings used as a proxy for this market; confidence capped at Low.", "");
+  }
+  lines.push(
     "## Insights",
     "",
   );
@@ -54,12 +65,21 @@ export function briefToMarkdown(detail: RunDetail): string {
       `- Median: ${money(stats.pay.median)}`,
       `- P25–P75: ${money(stats.pay.p25)} – ${money(stats.pay.p75)}`,
       `- Postings disclosing pay: ${stats.pay.disclosed_count} of ${stats.postings_relevant} (${formatPercent(stats.pay.disclosure_share)})`,
+      `- Salaries used: ${stats.pay.used_count} (${stats.pay.excluded_implausible} excluded as unusable; ${stats.pay.predicted_only_count} Adzuna estimates not used)`,
+      ...(stats.pay.note ? [`- Note: ${stats.pay.note}`] : []),
+      ...(stats.pay.fx
+        ? [
+            `- Converted from ${stats.pay.fx.from_currency} to ${stats.pay.fx.to_currency} at ${stats.pay.fx.rate.toFixed(4)}, ${stats.pay.fx.source} ${stats.pay.fx.rate_date}`,
+          ]
+        : []),
+      `- Confidence: ${stats.confidence.pay} (${stats.confidence.reasons.pay})`,
       "",
       "## Demand",
       "",
       `- Relevant postings: ${stats.postings_relevant} (of ${stats.postings_fetched} fetched)`,
       `- Posted in the last 7 / 14 / 30 days: ${stats.recency.le_7d} / ${stats.recency.le_14d} / ${stats.recency.le_30d}`,
-      `- Top employers: ${stats.top_employers.map((employer) => `${employer.name} (${employer.count})`).join(", ")}`,
+      `- Top employers: ${stats.top_employers.map((employer) => `${employer.name} (${employer.count})`).join(", ")} (${stats.distinct_employers} employers in total)`,
+      `- Confidence: ${stats.confidence.demand} (${stats.confidence.reasons.demand})`,
       "",
     );
   }

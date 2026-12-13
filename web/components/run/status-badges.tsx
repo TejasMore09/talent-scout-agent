@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, CircleDashed, Loader2, MessageCircleQuesti
 import type { LucideIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { Confidence, OutlookRating, RunStatus } from "@/lib/api/types";
 import { cn } from "@/lib/utils";
 
@@ -53,10 +54,13 @@ const CONFIDENCE_STYLE: Record<Confidence, { bars: number; className: string }> 
   Low: { bars: 1, className: "border-border bg-muted text-muted-foreground" },
 };
 
-/** "High confidence" chip with a 3-bar meter (the bars are decorative; the text carries it). */
-export function ConfidenceChip({ confidence }: { confidence: Confidence }) {
+/**
+ * "High confidence" chip with a 3-bar meter (the bars are decorative; the text carries it).
+ * With a reason (stats.confidence.reasons), the chip is focusable and shows it as a tooltip.
+ */
+export function ConfidenceChip({ confidence, reason }: { confidence: Confidence; reason?: string }) {
   const { bars, className } = CONFIDENCE_STYLE[confidence];
-  return (
+  const chip = (
     <Badge variant="outline" className={className}>
       <span className="flex items-end gap-px" aria-hidden="true">
         {[1, 2, 3].map((level) => (
@@ -68,6 +72,32 @@ export function ConfidenceChip({ confidence }: { confidence: Confidence }) {
         ))}
       </span>
       {confidence} confidence
+    </Badge>
+  );
+  if (!reason) return chip;
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          className="inline-flex cursor-help rounded-4xl focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+          aria-label={`${confidence} confidence: ${reason}`}
+        >
+          {chip}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent>{reason}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+/** "Limited data" marker: the outlook guard was applied (few postings or a country-wide proxy). */
+export function LimitedDataBadge() {
+  return (
+    <Badge variant="outline" className="border-warning/30 bg-warning-soft text-warning">
+      <AlertTriangle aria-hidden="true" />
+      Limited data
     </Badge>
   );
 }

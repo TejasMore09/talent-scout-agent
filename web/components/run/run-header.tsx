@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { ChevronLeft, FileDown, FileJson } from "lucide-react";
 
-import { OutlookBadge, RunStatusBadge } from "@/components/run/status-badges";
+import { LimitedDataBadge, OutlookBadge, RunStatusBadge } from "@/components/run/status-badges";
 import { Button } from "@/components/ui/button";
 import type { RunDetail } from "@/lib/api/types";
 import { briefToMarkdown, downloadFile, exportFileStem } from "@/lib/brief-export";
@@ -11,7 +11,9 @@ import { formatDateTime } from "@/lib/format";
 
 /** Role, location, outlook and status of a run, with brief downloads. */
 export function RunHeader({ detail }: { detail: RunDetail }) {
-  const { run, brief, request } = detail;
+  const { run, brief, request, stats } = detail;
+  // The rating is computed in code (stats.outlook); the brief repeats it.
+  const outlook = stats?.outlook.rating ?? brief?.hiring_outlook.rating ?? null;
   const role = brief?.role ?? request?.role ?? run.request_text;
   const location = brief?.location ?? request?.location ?? null;
   const market = [run.country?.toUpperCase(), run.currency].filter(Boolean).join(" · ");
@@ -41,7 +43,8 @@ export function RunHeader({ detail }: { detail: RunDetail }) {
             {location && <span className="text-muted-foreground">, {location}</span>}
           </h1>
           <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-            {brief && <OutlookBadge rating={brief.hiring_outlook.rating} />}
+            {outlook && <OutlookBadge rating={outlook} />}
+            {stats?.outlook.limited_data && <LimitedDataBadge />}
             <RunStatusBadge status={run.status} />
             <span>&ldquo;{run.request_text}&rdquo;</span>
             {market && <span>· {market}</span>}

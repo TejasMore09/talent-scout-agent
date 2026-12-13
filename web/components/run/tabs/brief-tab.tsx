@@ -1,14 +1,98 @@
-/** The brief: summary and outlook, insights with confidence and evidence counts, recommendations. */
-import { Briefcase, FileText, Lightbulb, Wallet } from "lucide-react";
+"use client";
 
-import { ConfidenceChip, OutlookBadge } from "@/components/run/status-badges";
+/** The brief: summary, hiring outlook, insights with confidence and evidence counts, recommendations. */
+import { Briefcase, FileText, Gauge, Lightbulb, Wallet } from "lucide-react";
+
+import { EvidenceLink } from "@/components/run/evidence-link";
+import { ConfidenceChip, LimitedDataBadge, OutlookBadge } from "@/components/run/status-badges";
 import { EmptyState } from "@/components/states";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import type { MarketBrief } from "@/lib/api/types";
-import { plural } from "@/lib/format";
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import type { MarketBrief, OutlookSignal, Stats } from "@/lib/api/types";
+import { formatPercent, plural } from "@/lib/format";
 
-export function BriefTab({ brief }: { brief: MarketBrief | null }) {
+/** The outlook signals in display order, with the most points each can earn (7 in total). */
+const SIGNALS: readonly { key: OutlookSignal; label: string; max: number }[] = [
+  { key: "kept", label: "Relevant postings", max: 2 },
+  { key: "share_7d", label: "Posted in the last 7 days", max: 2 },
+  { key: "distinct_employers", label: "Distinct employers", max: 2 },
+  { key: "pay_spread", label: "Pay spread (P75 ÷ P25)", max: 1 },
+];
+
+function signalValue(key: OutlookSignal, outlook: Stats["outlook"]): string {
+  const value = outlook.signals[key];
+  if (value === null) return "n/a";
+  if (key === "share_7d") return formatPercent(value);
+  if (key === "pay_spread") return value.toFixed(2);
+  return String(value);
+}
+
+/** The outlook from the stats: rating, confidence, the rule's basis verbatim and the points behind it. */
+function OutlookCard({ stats, briefReason }: { stats: Stats; briefReason: string }) {
+  const { outlook } = stats;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Gauge className="size-4 text-muted-foreground" aria-hidden="true" />
+          Hiring outlook
+        </CardTitle>
+        <CardDescription>A demand-side rule computed from the postings; candidate supply isn&apos;t measured.</CardDescription>
+        <CardAction>
+          <ConfidenceChip confidence={stats.confidence.outlook} reason={stats.confidence.reasons.outlook} />
+        </CardAction>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <OutlookBadge rating={outlook.rating} />
+          {outlook.limited_data && <LimitedDataBadge />}
+        </div>
+        <p className="text-sm">{outlook.basis}</p>
+        {briefReason && briefReason !== outlook.basis && (
+          <p className="text-sm text-muted-foreground">{briefReason}</p>
+        )}
+        <table className="w-full text-sm">
+          <caption className="sr-only">Demand points behind the outlook</caption>
+          <thead>
+            <tr className="border-b text-left text-xs text-muted-foreground">
+              <th scope="col" className="py-1.5 font-medium">Signal</th>
+              <th scope="col" className="py-1.5 text-right font-medium">Value</th>
+              <th scope="col" className="py-1.5 text-right font-medium">Points</th>
+            </tr>
+          </thead>
+          <tbody>
+            {SIGNALS.map((signal) => (
+              <tr key={signal.key} className="border-b last:border-0">
+                <th scope="row" className="py-1.5 text-left font-normal">{signal.label}</th>
+                <td className="py-1.5 text-right tabular-nums">
+                  <EvidenceLink path={`outlook.signals.${signal.key}`} metric={signal.label.toLowerCase()}>
+                    {signalValue(signal.key, outlook)}
+                  </EvidenceLink>
+                </td>
+                <td className="py-1.5 text-right tabular-nums">
+                  {outlook.points[signal.key]} / {signal.max}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr className="border-t font-medium">
+              <th scope="row" className="py-1.5 text-left">Total</th>
+              <td />
+              <td className="py-1.5 text-right tabular-nums">{outlook.total_points} / 7</td>
+            </tr>
+          </tfoot>
+        </table>
+        <p className="text-xs text-muted-foreground">
+          0–2 points: Favourable · 3–4: Competitive · 5–7: Hard to fill.
+          {outlook.limited_data && " With limited data the rating is adjusted, as the basis above says."}
+        </p>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function BriefTab({ brief, stats }: { brief: MarketBrief | null; stats: Stats | null }) {
   if (!brief) {
     return <EmptyState title="No brief for this run" description="The run ended before a brief was written." />;
   }
@@ -25,12 +109,16 @@ export function BriefTab({ brief }: { brief: MarketBrief | null }) {
           </CardHeader>
           <CardContent className="space-y-4">
             <p className="text-base leading-relaxed">{brief.summary}</p>
-            <div className="flex flex-col gap-2 rounded-lg border bg-muted/40 p-3 sm:flex-row sm:items-center">
-              <OutlookBadge rating={brief.hiring_outlook.rating} className="w-fit" />
-              <p className="text-sm text-muted-foreground">{brief.hiring_outlook.reason}</p>
-            </div>
+            {!stats && (
+              <div className="flex flex-col gap-2 rounded-lg border bg-muted/40 p-3 sm:flex-row sm:items-center">
+                <OutlookBadge rating={brief.hiring_outlook.rating} className="w-fit" />
+                <p className="text-sm text-muted-foreground">{brief.hiring_outlook.reason}</p>
+              </div>
+            )}
           </CardContent>
         </Card>
+
+        {stats && <OutlookCard stats={stats} briefReason={brief.hiring_outlook.reason} />}
 
         <section aria-labelledby="insights-heading" className="space-y-3">
           <h2 id="insights-heading" className="flex items-center gap-2 font-semibold">

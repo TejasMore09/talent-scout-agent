@@ -1,6 +1,9 @@
 "use client";
 
-/** The postings behind the brief: a sortable, filterable table (TanStack Table v9). */
+/**
+ * The postings behind the brief: a sortable, filterable table (TanStack Table v9).
+ * An evidence link elsewhere on the page can narrow it to the postings behind one number.
+ */
 import { useMemo, useState } from "react";
 import {
   columnFilteringFeature,
@@ -16,17 +19,19 @@ import {
   useTable,
   type SortingState,
 } from "@tanstack/react-table";
-import { ArrowDown, ArrowUp, ArrowUpDown, ExternalLink, Search } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, ExternalLink, Filter, Search, X } from "lucide-react";
 
+import type { EvidenceFilter } from "@/components/run/evidence-link";
 import { EmptyState } from "@/components/states";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { Posting } from "@/lib/api/types";
-import { formatDate, formatSalaryRange } from "@/lib/format";
+import { formatDate, formatSalaryRange, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 // v9 features are opt-in: sorting, plus a global text filter (which needs column filtering).
@@ -49,7 +54,7 @@ function salaryMidpoint(posting: Posting): number | undefined {
   return min ?? max ?? undefined;
 }
 
-function SalaryCell({ posting, currency }: { posting: Posting; currency: string }) {
+function SalaryCell({ posting, currency, excluded }: { posting: Posting; currency: string; excluded: boolean }) {
   const range = formatSalaryRange(posting.salary_min, posting.salary_max, currency);
   if (!range) return <span className="text-muted-foreground">Not listed</span>;
   return (
@@ -58,6 +63,10 @@ function SalaryCell({ posting, currency }: { posting: Posting; currency: string 
       {posting.salary_is_predicted ? (
         <Badge variant="outline" className="text-muted-foreground" title="Adzuna's estimate: not counted as disclosed pay">
           Estimated
+        </Badge>
+      ) : excluded ? (
+        <Badge variant="outline" className="border-warning/30 bg-warning-soft text-warning" title="Range too wide or implausible: not used for pay figures">
+          Disclosed, not used
         </Badge>
       ) : (
         <Badge variant="outline" className="border-success/30 bg-success-soft text-success">
@@ -68,7 +77,7 @@ function SalaryCell({ posting, currency }: { posting: Posting; currency: string 
   );
 }
 
-function buildColumns(currency: string) {
+function buildColumns(currency: string, excludedIds: ReadonlySet<string>) {
   return column.columns([
     column.accessor("title", {
       header: "Title",
@@ -95,11 +104,13 @@ function buildColumns(currency: string) {
     }),
     column.accessor(salaryMidpoint, {
       id: "salary",
-      header: `Salary (${currency}, annual)`,
+      header: `Salary (${currency}, as posted)`,
       sortFn: "basic",
       sortUndefined: "last",
       enableGlobalFilter: false,
-      cell: (info) => <SalaryCell posting={info.row.original} currency={currency} />,
+      cell: (info) => (
+        <SalaryCell posting={info.row.original} currency={currency} excluded={excludedIds.has(info.row.original.id)} />
+      ),
     }),
     column.display({
       id: "link",
@@ -122,16 +133,31 @@ function buildColumns(currency: string) {
 
 const ARIA_SORT = { asc: "ascending", desc: "descending" } as const;
 
-export function EvidenceTab({ postings, currency }: { postings: Posting[]; currency: string }) {
+interface EvidenceTabProps {
+  postings: Posting[];
+  /** The currency salaries were posted in (before any conversion). */
+  currency: string;
+  /** Postings whose stated pay was excluded from the pay figures (stats.evidence). */
+  excludedIds: ReadonlySet<string>;
+  /** Set by an evidence link: show only the postings behind that number. */
+  filter: EvidenceFilter | null;
+  onClearFilter: () => void;
+}
+
+export function EvidenceTab({ postings, currency, excludedIds, filter, onClearFilter }: EvidenceTabProps) {
   const [sorting, setSorting] = useState<SortingState>([{ id: "created", desc: true }]);
   const [globalFilter, setGlobalFilter] = useState("");
   const [disclosedOnly, setDisclosedOnly] = useState(false);
 
-  const columns = useMemo(() => buildColumns(currency), [currency]);
-  const data = useMemo(
-    () => (disclosedOnly ? postings.filter((posting) => !posting.salary_is_predicted && salaryMidpoint(posting) !== undefined) : postings),
-    [postings, disclosedOnly],
-  );
+  const columns = useMemo(() => buildColumns(currency, excludedIds), [currency, excludedIds]);
+  const data = useMemo(() => {
+    const ids = filter ? new Set(filter.ids) : null;
+    return postings.filter(
+      (posting) =>
+        (!ids || ids.has(posting.id)) &&
+        (!disclosedOnly || (!posting.salary_is_predicted && salaryMidpoint(posting) !== undefined)),
+    );
+  }, [postings, filter, disclosedOnly]);
 
   const table = useTable({
     features,
@@ -154,8 +180,8 @@ export function EvidenceTab({ postings, currency }: { postings: Posting[]; curre
       <CardHeader>
         <CardTitle>Evidence</CardTitle>
         <CardDescription>
-          The job postings the brief is built on. Estimated salaries are Adzuna&apos;s predictions and never count as
-          disclosed pay.
+          The job postings the brief is built on, with salaries as posted (per year, month, day or hour). Estimated
+          salaries are Adzuna&apos;s predictions and never count as disclosed pay.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -180,9 +206,26 @@ export function EvidenceTab({ postings, currency }: { postings: Posting[]; curre
           </div>
         </div>
 
-        <p className="text-sm text-muted-foreground" aria-live="polite">
-          Showing {rows.length} of {postings.length} postings
-        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          {filter && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 py-0.5 pr-0.5 pl-2.5 text-sm text-primary">
+              <Filter className="size-3.5" aria-hidden="true" />
+              Filtered: {plural(filter.ids.length, "posting")} behind {filter.label}
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                className="rounded-full text-primary hover:bg-primary/15 hover:text-primary"
+                onClick={onClearFilter}
+                aria-label="Clear the evidence filter"
+              >
+                <X aria-hidden="true" />
+              </Button>
+            </span>
+          )}
+          <p className="text-sm text-muted-foreground" aria-live="polite">
+            Showing {rows.length} of {postings.length} postings
+          </p>
+        </div>
 
         <div className="rounded-lg border">
           <Table>
