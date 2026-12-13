@@ -1,0 +1,273 @@
+# API contract
+
+The FastAPI backend (Phase 6) implements this contract. The Next.js frontend codes against it from day one, using mock fixtures until the API is live.
+Python models backing it: `src/scout/service.py` (`RunRecord`, `RunEvent`, `RunDetail`) and `src/scout/state.py` (`MarketBrief` and the rest).
+
+- Base URL: `NEXT_PUBLIC_API_URL` (local: `http://localhost:8000`)
+- Content type: `application/json` (SSE stream: `text/event-stream`)
+- CORS: only `WEB_ORIGIN` is allowed (local: `http://localhost:3000`)
+- Times: ISO 8601 UTC strings, e.g. `"2026-12-14T09:30:12.481Z"`
+- IDs: `run_id` is a UUID. It is also the LangGraph `thread_id`, so a paused run resumes on the same thread.
+
+## Run lifecycle
+
+```
+POST /runs ──► pending ──GET /stream──► running ──► completed
+                                          │    └──► failed
+                                          ▼
+                                   awaiting_input ──POST /resume──► pending ──GET /stream──► running ...
+```
+
+| status | Meaning | What the client does next |
+|---|---|---|
+| `pending` | Created or answered, not executing yet | Open `GET /runs/{id}/stream` |
+| `running` | The graph is executing | Keep reading the stream. If the stream dropped, open it again to continue from the last checkpoint. |
+| `awaiting_input` | Paused on clarifying questions | Show the question card, then `POST /runs/{id}/resume` |
+| `completed` | Finished | `GET /runs/{id}` for the full result |
+| `failed` | A step failed | Show `run.error` |
+
+## Endpoints
+
+### `POST /runs`: start a run
+Request:
+```json
+{ "request": "Data Analyst, Bangalore", "country": "in", "currency": "INR" }
+```
+`country` (two-letter Adzuna code) and `currency` (ISO code) are optional.
+
+Response `201`: a `RunRecord`
+```json
+{
+  "run_id": "385eb9bb-c461-473f-9769-c539bbd750f3",
+  "request_text": "Data Analyst, Bangalore",
+  "country": "in",
+  "currency": "INR",
+  "status": "pending",
+  "questions": [],
+  "error": null,
+  "created_at": "2026-12-14T09:30:12.481Z",
+  "updated_at": "2026-12-14T09:30:12.481Z"
+}
+```
+Errors: `422 invalid_run_state` if the request is empty, `422 validation_error` for a bad body.
+
+### `GET /runs/{run_id}/stream`: run and stream progress (SSE)
+This executes the graph until it finishes or pauses. Each SSE message carries one `RunEvent`:
+```
+event: progress
+data: {"type":"progress","run_id":"…","data":{"node":"plan_search","label":"Search planned","ms":1816},"ts":"…"}
+
+```
+The stream closes after an `interrupt`, a `done` or an `error` event.
+
+| `type` | `data` | When |
+|---|---|---|
+| `progress` | `{ "node": string, "label": string, "ms": number }` | After each step finishes |
+| `interrupt` | `{ "questions": string[] (1–3), "round": 1 \| 2 }` | The agent needs answers; the status is now `awaiting_input` |
+| `brief` | `{ "brief": MarketBrief }` | The brief is ready (from Phase 4), just before `done` |
+| `done` | `{ "summary": RunSummary }` | The run completed |
+| `error` | `{ "code": string, "message": string }` | The run failed, or can't be streamed in its current state |
+
+Progress `node` values, in the usual order (`label` is the human-readable text):
+
+| node | label | Phase |
+|---|---|---|
+| `intake` | Request parsed | 1 |
+| `assess_clarity` | Clarity checked | 1 |
+| `clarify` | Answers recorded | 1 |
+| `plan_search` | Search planned | 1 |
+| `fetch` / `fetch_agent`, `tools`, `collect_postings`, `broaden` | Postings fetched / … | 1–2 |
+| `analyse_batch` (×N), `merge_analysis`, `compute_stats`, `write_brief`, `render` | … | 3–4 |
+
+New nodes appear as the graph grows. The client must render any unknown `node` using its `label`.
+
+`RunSummary`:
+```json
+{
+  "role": "Data Analyst",
+  "location": "Bangalore",
+  "plan": { "title_variants": ["Data Analyst", "Business Data Analyst", "BI Analyst"], "location": "Bangalore",
+            "country_code": "in", "max_days_old": 30, "target_postings": 100 },
+  "postings": 50,
+  "clarify_rounds": 0,
+  "assumptions": [],
+  "errors": []
+}
+```
+
+Example stream for an ambiguous request ("Engineer, Texas"):
+```
+event: progress   data: {"type":"progress","data":{"node":"intake","label":"Request parsed","ms":3261},…}
+event: progress   data: {"type":"progress","data":{"node":"assess_clarity","label":"Clarity checked","ms":3180},…}
+event: interrupt  data: {"type":"interrupt","data":{"round":1,"questions":[
+                    "What engineering discipline are you hiring for (e.g., Software, Mechanical, Civil)?",
+                    "All of Texas, or a specific city (e.g., Austin, Dallas, Houston)?"]},…}
+```
+
+### `POST /runs/{run_id}/resume`: answer the clarifying questions
+Request: one answer per question, in order. An empty string means "no answer"; the agent then asks once more, or proceeds with stated assumptions.
+```json
+{ "answers": ["Software engineer", "Austin"] }
+```
+Response `200`: a `RunRecord` with `status: "pending"`. Then open `GET /runs/{run_id}/stream` again; it is the same run on the same thread.
+Errors: `404 run_not_found`; `409 invalid_run_state` if the run is not `awaiting_input`.
+
+### `GET /runs/{run_id}`: run detail
+Response `200`:
+```json
+{
+  "run": { "...": "RunRecord" },
+  "request": { "raw_text": "Engineer, Texas", "role": "Engineer", "location": "Texas", "seniority": null,
+               "work_mode": null, "currency": null, "country": null },
+  "plan": { "title_variants": ["Software Engineer", "Software Developer"], "location": "Austin, TX",
+            "country_code": "us", "max_days_old": 30, "target_postings": 100 },
+  "qa_log": [ { "question": "What engineering discipline…?", "answer": "Software engineer" } ],
+  "assumptions": [],
+  "postings": [ "Posting", "…" ],
+  "stats": "Stats | null",
+  "skills": [ "SkillCount", "…" ],
+  "brief": "MarketBrief | null",
+  "run_notes": [ "Search plan: Software Engineer, … in Austin, TX (us), last 30 days" ],
+  "errors": [ "fetch: Adzuna HTTP 503 on page 2 after 3 attempts" ],
+  "timings": [ { "node": "intake", "ms": 3261 }, { "node": "fetch", "ms": 2168 } ]
+}
+```
+`errors` merges fetch errors and step errors. Errors: `404 run_not_found`.
+
+### `GET /runs?limit=50`: past runs
+Response `200`: `{ "runs": RunRecord[] }`, newest first.
+
+### `GET /health`
+Response `200`: `{ "status": "ok" }`
+
+## Shared types (TypeScript view)
+
+```ts
+type RunStatus = "pending" | "running" | "awaiting_input" | "completed" | "failed";
+
+interface RunRecord {
+  run_id: string; request_text: string; country: string | null; currency: string | null;
+  status: RunStatus; questions: string[]; error: string | null;
+  created_at: string; updated_at: string;
+}
+
+interface RunEvent {
+  type: "progress" | "interrupt" | "brief" | "error" | "done";
+  run_id: string; data: Record<string, unknown>; ts: string;
+}
+
+interface Posting {
+  id: string; title: string; company: string | null; location: string | null;
+  created: string | null;            // ISO date of the ad
+  description: string;               // a snippet, not the full ad
+  salary_min: number | null; salary_max: number | null;
+  salary_is_predicted: boolean;      // true = Adzuna's estimate; never counted as disclosed pay
+  contract_time: string | null; url: string;
+}
+
+// Provisional until Phases 3–4 (field names will be kept; more fields may be added).
+interface Stats {
+  postings_fetched: number; postings_relevant: number;
+  recency: { le_7d: number; le_14d: number; le_30d: number };
+  top_employers: { name: string; count: number }[];
+  pay: {
+    currency: string; period: "annual";
+    disclosed_count: number; disclosure_share: number;          // 0..1
+    median: number | null; p25: number | null; p75: number | null;
+    distribution: { min: number; max: number; count: number }[];
+  };
+  confidence: { demand: Confidence; pay: Confidence; skills: Confidence };
+}
+interface SkillCount { skill: string; count: number; share: number }   // count = postings mentioning it
+
+type Confidence = "High" | "Medium" | "Low";
+
+interface MarketBrief {
+  role: string; location: string;
+  summary: string;                                   // 2–3 sentences
+  insights: { finding: string; confidence: Confidence; postings_behind: number }[];
+  recommendations: { job_title: string; salary_band: string; lead_skills: string[] };
+  hiring_outlook: { rating: "Favourable" | "Competitive" | "Hard to fill"; reason: string };
+  run_notes: {
+    questions_asked: string[]; answers_given: string[];
+    postings_fetched: number; postings_relevant: number; fetch_attempts: number;
+    assumptions: string[]; errors: string[]; timings_ms: Record<string, number>;
+  };
+}
+```
+Every number in `MarketBrief` and `Stats` is computed in code from the postings; the LLM only writes the wording.
+
+## Errors
+
+Every non-2xx response has this shape:
+```json
+{ "error": { "code": "run_not_found", "message": "No run with id 1234." } }
+```
+
+| code | HTTP | Meaning |
+|---|---|---|
+| `validation_error` | 422 | The request body doesn't match the schema |
+| `invalid_run_state` | 409 (422 for an empty request) | The action isn't allowed in the run's current status |
+| `run_not_found` | 404 | Unknown `run_id` |
+| `internal_error` | 500 | Unexpected server error (logged) |
+
+Inside an SSE stream, failures arrive as an `error` event (`code`: `run_failed` or `invalid_run_state`), never as a broken connection.
+
+## Appendix: `MarketBrief` JSON Schema
+Generated with `MarketBrief.model_json_schema()` (`src/scout/state.py`). Regenerate it if the model changes:
+`uv run python -c "import json; from scout.state import MarketBrief; print(json.dumps(MarketBrief.model_json_schema(), indent=2))"`
+
+```json
+{
+  "$defs": {
+    "Insight": {
+      "properties": {
+        "finding": { "description": "One specific finding, using only numbers from the provided stats.", "title": "Finding", "type": "string" },
+        "confidence": { "description": "Set in code from the evidence count.", "enum": ["High", "Medium", "Low"], "title": "Confidence", "type": "string" },
+        "postings_behind": { "description": "How many postings support this finding.", "minimum": 0, "title": "Postings Behind", "type": "integer" }
+      },
+      "required": ["finding", "confidence", "postings_behind"], "title": "Insight", "type": "object"
+    },
+    "Outlook": {
+      "properties": {
+        "rating": { "enum": ["Favourable", "Competitive", "Hard to fill"], "title": "Rating", "type": "string" },
+        "reason": { "description": "One line explaining the rating.", "title": "Reason", "type": "string" }
+      },
+      "required": ["rating", "reason"], "title": "Outlook", "type": "object"
+    },
+    "Recommendations": {
+      "properties": {
+        "job_title": { "description": "Suggested title for the job ad.", "title": "Job Title", "type": "string" },
+        "salary_band": { "description": "Suggested band, from the computed P25-P75 range.", "title": "Salary Band", "type": "string" },
+        "lead_skills": { "description": "Top skills to lead the job description with.", "items": { "type": "string" }, "title": "Lead Skills", "type": "array" }
+      },
+      "required": ["job_title", "salary_band", "lead_skills"], "title": "Recommendations", "type": "object"
+    },
+    "RunNotes": {
+      "properties": {
+        "questions_asked": { "items": { "type": "string" }, "title": "Questions Asked", "type": "array" },
+        "answers_given": { "items": { "type": "string" }, "title": "Answers Given", "type": "array" },
+        "postings_fetched": { "title": "Postings Fetched", "type": "integer" },
+        "postings_relevant": { "title": "Postings Relevant", "type": "integer" },
+        "fetch_attempts": { "title": "Fetch Attempts", "type": "integer" },
+        "assumptions": { "items": { "type": "string" }, "title": "Assumptions", "type": "array" },
+        "errors": { "items": { "type": "string" }, "title": "Errors", "type": "array" },
+        "timings_ms": { "additionalProperties": { "type": "integer" }, "title": "Timings Ms", "type": "object" }
+      },
+      "required": ["questions_asked", "answers_given", "postings_fetched", "postings_relevant", "fetch_attempts", "assumptions", "errors", "timings_ms"],
+      "title": "RunNotes", "type": "object"
+    }
+  },
+  "properties": {
+    "role": { "title": "Role", "type": "string" },
+    "location": { "title": "Location", "type": "string" },
+    "summary": { "description": "2-3 sentences on the market for this role and location.", "title": "Summary", "type": "string" },
+    "insights": { "items": { "$ref": "#/$defs/Insight" }, "title": "Insights", "type": "array" },
+    "recommendations": { "$ref": "#/$defs/Recommendations" },
+    "hiring_outlook": { "$ref": "#/$defs/Outlook" },
+    "run_notes": { "$ref": "#/$defs/RunNotes" }
+  },
+  "required": ["role", "location", "summary", "insights", "recommendations", "hiring_outlook", "run_notes"],
+  "title": "MarketBrief", "type": "object"
+}
+```

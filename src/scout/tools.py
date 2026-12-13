@@ -1,0 +1,190 @@
+"""The jobs tool: Adzuna search exposed as a LangChain @tool.
+
+Design rules:
+- Never raise. Every failure becomes an error string in the returned dict, so the
+  graph keeps going and the brief's run notes can say what went wrong.
+- Fetch several result pages concurrently (asyncio.gather) within the page cap.
+- Cache successful pages in-process for 1 hour (same query, same day -> same answer).
+- Only individual postings are used; Adzuna's salary histogram/history endpoints never are.
+"""
+
+import asyncio
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from datetime import date
+from typing import Any
+
+import httpx
+from langchain_core.tools import tool
+
+from scout.config import get_settings
+
+logger = logging.getLogger("scout.tools")
+
+ADZUNA_URL = "https://api.adzuna.com/v1/api/jobs/{country}/search/{page}"
+RESULTS_PER_PAGE = 50
+REQUEST_TIMEOUT_S = 10.0
+MAX_ATTEMPTS = 3                 # 1 try + 2 retries
+BACKOFF_S = (1.0, 2.0)           # wait before retry 1 and retry 2
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+Sleep = Callable[[float], Awaitable[None]]
+
+# (what, where, country, max_days_old, page, date) -> (expires_at, page_result)
+_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+
+
+def clear_cache() -> None:
+    """Forget every cached page (used by tests)."""
+    _CACHE.clear()
+
+
+def compact_posting(raw: dict[str, Any]) -> dict[str, Any]:
+    """Flatten one Adzuna result into the fields we use (keeps tokens and memory low)."""
+    company = raw.get("company") or {}
+    location = raw.get("location") or {}
+    return {
+        "id": str(raw.get("id", "")),
+        "title": raw.get("title") or "",
+        "company": company.get("display_name"),
+        "location": location.get("display_name"),
+        "created": raw.get("created"),
+        "description": raw.get("description") or "",
+        "salary_min": raw.get("salary_min"),
+        "salary_max": raw.get("salary_max"),
+        # Adzuna sends 0/1 (sometimes as strings). 1 means the salary is Adzuna's estimate.
+        "salary_is_predicted": str(raw.get("salary_is_predicted", "0")) == "1",
+        "contract_time": raw.get("contract_time"),
+        "url": raw.get("redirect_url") or "",
+    }
+
+
+async def fetch_adzuna_page(
+    client: httpx.AsyncClient,
+    country: str,
+    page: int,
+    params: dict[str, Any],
+    sleep: Sleep = asyncio.sleep,
+) -> dict[str, Any]:
+    """GET one results page with retry + backoff. Returns {"ok": True, ...} or {"ok": False, "error"}."""
+    url = ADZUNA_URL.format(country=country, page=page)
+    last_error = "unknown error"
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            response = await client.get(url, params=params, timeout=REQUEST_TIMEOUT_S)
+        except httpx.TimeoutException:
+            last_error = f"timeout after {REQUEST_TIMEOUT_S:.0f}s"
+        except httpx.TransportError as exc:
+            last_error = f"connection error ({type(exc).__name__})"
+        else:
+            if response.status_code == 200:
+                body = response.json()
+                return {
+                    "ok": True,
+                    "total_available": int(body.get("count", 0)),
+                    "postings": [compact_posting(r) for r in body.get("results", [])],
+                }
+            if response.status_code not in RETRYABLE_STATUS:
+                return {"ok": False, "error": f"Adzuna HTTP {response.status_code} on page {page}"}
+            last_error = f"Adzuna HTTP {response.status_code}"
+        if attempt < MAX_ATTEMPTS:
+            logger.info("adzuna_retry page=%d attempt=%d reason=%s", page, attempt, last_error)
+            await sleep(BACKOFF_S[attempt - 1])
+    return {"ok": False, "error": f"{last_error} on page {page} after {MAX_ATTEMPTS} attempts"}
+
+
+async def search_jobs_impl(
+    what: str,
+    where: str,
+    country: str,
+    max_days_old: int = 30,
+    pages: int = 1,
+    client: httpx.AsyncClient | None = None,
+    sleep: Sleep = asyncio.sleep,
+) -> dict[str, Any]:
+    """Fetch `pages` result pages concurrently and merge them. Never raises.
+
+    Returns {"ok", "total_available", "postings", "pages_fetched", "errors"}.
+    """
+    settings = get_settings()
+    country = country.lower().strip()
+    if country not in settings.adzuna_countries:
+        supported = ", ".join(settings.adzuna_countries)
+        return _failure(f"Adzuna does not cover country '{country}'. Supported: {supported}")
+    if not settings.adzuna_app_id or settings.adzuna_app_key is None:
+        return _failure("ADZUNA_APP_ID / ADZUNA_APP_KEY are not set")
+
+    pages = max(1, min(pages, settings.max_pages_per_fetch))
+    params = {
+        "app_id": settings.adzuna_app_id,
+        "app_key": settings.adzuna_app_key.get_secret_value(),
+        "what": what,
+        "where": where,
+        "max_days_old": max_days_old,
+        "results_per_page": RESULTS_PER_PAGE,
+        "content-type": "application/json",
+    }
+
+    async def one_page(http: httpx.AsyncClient, page: int) -> dict[str, Any]:
+        key = (what.lower(), where.lower(), country, max_days_old, page, date.today().isoformat())
+        cached = _CACHE.get(key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+        result = await fetch_adzuna_page(http, country, page, params, sleep)
+        if result["ok"]:
+            _CACHE[key] = (time.monotonic() + settings.adzuna_cache_ttl_seconds, result)
+        return result
+
+    if client is not None:
+        results = await asyncio.gather(*(one_page(client, p) for p in range(1, pages + 1)))
+    else:
+        async with httpx.AsyncClient() as http:
+            results = await asyncio.gather(*(one_page(http, p) for p in range(1, pages + 1)))
+
+    return _merge_pages(results)
+
+
+def _merge_pages(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Combine page results, dropping duplicate ids, and collect page errors."""
+    postings: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    errors: list[str] = []
+    total_available = 0
+    for result in results:
+        if not result["ok"]:
+            errors.append(result["error"])
+            continue
+        total_available = max(total_available, result["total_available"])
+        for posting in result["postings"]:
+            if posting["id"] not in seen:
+                seen.add(posting["id"])
+                postings.append(posting)
+    return {
+        "ok": bool(postings) or not errors,
+        "total_available": total_available,
+        "postings": postings,
+        "pages_fetched": sum(1 for r in results if r["ok"]),
+        "errors": errors,
+    }
+
+
+def _failure(message: str) -> dict[str, Any]:
+    return {"ok": False, "total_available": 0, "postings": [], "pages_fetched": 0, "errors": [message]}
+
+
+@tool
+async def search_jobs(what: str, where: str, country: str, max_days_old: int = 30, pages: int = 1) -> dict[str, Any]:
+    """Search real job postings on Adzuna.
+
+    Args:
+        what: job title or keywords, e.g. "data analyst".
+        where: city or region, e.g. "Bangalore".
+        country: two-letter lowercase Adzuna country code, e.g. "in", "us", "gb".
+        max_days_old: only postings from the last N days.
+        pages: result pages to fetch (50 postings each), fetched concurrently.
+
+    Returns a dict with "postings" (id, title, company, location, created, description,
+    salary_min, salary_max, salary_is_predicted, url), "total_available" and "errors".
+    """
+    return await search_jobs_impl(what, where, country, max_days_old, pages)

@@ -2,47 +2,115 @@
 
 Usage:
     uv run python cli.py "Data Analyst, Bangalore"
+    uv run python cli.py "Engineer, Texas"          # pauses and asks clarifying questions
+    uv run python cli.py "Nurse, Sydney" --country au --currency AUD
 """
 
 import argparse
+import asyncio
 import sys
 import time
-import uuid
+from typing import Any
 
 from scout.config import get_settings
-from scout.graph import build_graph
+from scout.graph import build_graph, default_checkpointer
 from scout.log_utils import setup_logging
+from scout.service import InMemoryRunStore, RunEvent, ScoutService, ServiceError
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Talent Market Scout Agent")
     parser.add_argument("request", help='Hiring request, e.g. "Data Analyst, Bangalore"')
+    parser.add_argument("--country", help="Two-letter Adzuna country code, e.g. in, us, gb")
+    parser.add_argument("--currency", help="Currency for pay, e.g. INR, USD")
     return parser.parse_args(argv)
+
+
+def ask(questions: list[str], round_number: int) -> list[str]:
+    """Ask each question in the terminal. Empty input or end of input counts as a vague answer."""
+    print(f"\nThe agent needs a little more detail (round {round_number}):")
+    answers = []
+    for number, question in enumerate(questions, start=1):
+        print(f"  {number}. {question}")
+        try:
+            answer = input("     > ")
+        except EOFError:
+            answer = ""
+        answers.append(answer)
+    return answers
+
+
+def print_event(event: RunEvent) -> None:
+    if event.type == "progress":
+        print(f"  [ok] {event.data['label']} ({event.data['ms']} ms)")
+    elif event.type == "error":
+        print(f"  [error] {event.data['code']}: {event.data['message']}")
+
+
+def print_result(state: dict[str, Any], total_s: float) -> None:
+    request, plan = state.get("request") or {}, state.get("plan") or {}
+    print("\n=== Result ===")
+    print(f"Request: role={request.get('role')!r} location={request.get('location')!r}")
+    for item in state.get("qa_log", []):
+        print(f"Q: {item['question']}\nA: {item['answer'] or '(no answer)'}")
+    for assumption in state.get("assumptions", []):
+        print(f"Assumed: {assumption}")
+    if plan:
+        print(f"Plan: titles={plan['title_variants']} where={plan['location']!r} country={plan['country_code']}")
+    for note in state.get("run_notes", []):
+        print(f"Note: {note}")
+    for posting in state.get("postings", [])[:5]:
+        print(f"  - {posting['title']} | {posting['company']} | {posting['location']} | {salary_text(posting)}")
+    for error in [*state.get("fetch_errors", []), *state.get("errors", [])]:
+        print(f"Error: {error}")
+    timings = ", ".join(f"{t['node']}={t['ms']}ms" for t in state.get("timings", []))
+    print(f"Timings: {timings}")
+    print(f"Total: {total_s:.1f}s")
+
+
+def salary_text(posting: dict[str, Any]) -> str:
+    if posting.get("salary_min") is None and posting.get("salary_max") is None:
+        return "no salary"
+    label = "predicted" if posting.get("salary_is_predicted") else "disclosed"
+    return f"{posting.get('salary_min')}-{posting.get('salary_max')} ({label})"
+
+
+async def run(request_text: str, country: str | None, currency: str | None) -> int:
+    service = ScoutService(build_graph(default_checkpointer()), InMemoryRunStore())
+    start = time.perf_counter()
+    record = await service.start_run(request_text, country, currency)
+    print(f"run_id: {record.run_id}")
+
+    while True:
+        pause: RunEvent | None = None
+        async for event in service.stream_run(record.run_id):
+            print_event(event)
+            if event.type == "interrupt":
+                pause = event
+        if pause is None:
+            break
+        answers = ask(pause.data["questions"], pause.data["round"])
+        await service.resume_run(record.run_id, answers)  # same run_id = same thread_id
+
+    detail = await service.get_run(record.run_id)
+    print_result(detail.state, time.perf_counter() - start)
+    return 0 if detail.run.status == "completed" else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    request_text = args.request.strip()
-    if not request_text:
+    if not args.request.strip():
         print('Please give a hiring request, e.g.: python cli.py "Data Analyst, Bangalore"')
         return 2
-
-    settings = get_settings()
-    setup_logging(settings.log_level)
-
-    graph = build_graph()
-    thread_id = str(uuid.uuid4())
-    config = {"configurable": {"thread_id": thread_id}}
-
-    start = time.perf_counter()
-    result = graph.invoke({"request_text": request_text, "run_notes": []}, config)
-    total_s = time.perf_counter() - start
-
-    print(f"\nthread_id: {thread_id}")
-    for note in result["run_notes"]:
-        print(f"- {note}")
-    print(f"total: {total_s:.2f}s")
-    return 0
+    setup_logging(get_settings().log_level)
+    try:
+        return asyncio.run(run(args.request, args.country, args.currency))
+    except ServiceError as exc:
+        print(f"Error ({exc.code}): {exc.message}")
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        return 130
 
 
 if __name__ == "__main__":

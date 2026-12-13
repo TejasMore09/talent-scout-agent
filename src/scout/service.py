@@ -1,0 +1,241 @@
+"""The service layer: the only entry point to the graph. The CLI and the API both use it.
+
+A run's life:   pending -> running -> awaiting_input -> pending -> running -> completed | failed
+                start_run   stream_run  (interrupt)    resume_run  stream_run
+
+`stream_run` decides what to feed the graph from the run's status, so nothing but the
+RunRecord and the checkpointer needs to be stored between HTTP requests:
+- pending, no answers  -> the initial state (a fresh run)
+- pending, with answers -> Command(resume=answers) (answering the clarifying questions)
+- running              -> None: continue from the last checkpoint (the stream had dropped)
+"""
+
+import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from typing import Any, Literal, Protocol
+
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command
+from pydantic import BaseModel, Field
+from pydantic_core import to_jsonable_python
+
+from scout.state import initial_state
+
+RunStatus = Literal["pending", "running", "awaiting_input", "completed", "failed"]
+EventType = Literal["progress", "interrupt", "brief", "error", "done"]
+
+# What each node's completion means, for the live progress timeline.
+PROGRESS_LABELS: dict[str, str] = {
+    "intake": "Request parsed",
+    "assess_clarity": "Clarity checked",
+    "clarify": "Answers recorded",
+    "plan_search": "Search planned",
+    "fetch": "Postings fetched",
+}
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+class RunRecord(BaseModel):
+    """What we store about a run outside the graph (history list, status, pending answers)."""
+
+    run_id: str
+    request_text: str
+    country: str | None = None
+    currency: str | None = None
+    status: RunStatus = "pending"
+    questions: list[str] = Field(default_factory=list)  # open questions while awaiting_input
+    pending_answers: list[str] | None = None             # answers waiting to be fed to the graph
+    error: str | None = None
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
+class RunEvent(BaseModel):
+    """One item of a run's live stream (sent to the web app as an SSE event)."""
+
+    type: EventType
+    run_id: str
+    data: dict[str, Any] = Field(default_factory=dict)
+    ts: datetime = Field(default_factory=_now)
+
+
+class RunDetail(BaseModel):
+    """A run's record plus the graph's current state (JSON-ready)."""
+
+    run: RunRecord
+    state: dict[str, Any]
+
+
+class ServiceError(Exception):
+    """A typed error the API turns into {"error": {"code", "message"}}."""
+
+    code = "service_error"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class RunNotFound(ServiceError):
+    code = "run_not_found"
+
+
+class InvalidRunState(ServiceError):
+    code = "invalid_run_state"
+
+
+class RunStore(Protocol):
+    """Where RunRecords live. In memory for now; Postgres in Phase 6."""
+
+    async def save(self, record: RunRecord) -> None: ...
+    async def get(self, run_id: str) -> RunRecord | None: ...
+    async def list(self, limit: int = 50) -> list[RunRecord]: ...
+
+
+class InMemoryRunStore:
+    def __init__(self) -> None:
+        self._records: dict[str, RunRecord] = {}
+
+    async def save(self, record: RunRecord) -> None:
+        self._records[record.run_id] = record
+
+    async def get(self, run_id: str) -> RunRecord | None:
+        return self._records.get(run_id)
+
+    async def list(self, limit: int = 50) -> list[RunRecord]:
+        records = sorted(self._records.values(), key=lambda r: r.created_at, reverse=True)
+        return records[:limit]
+
+
+class ScoutService:
+    def __init__(self, graph: CompiledStateGraph, store: RunStore) -> None:
+        self._graph = graph
+        self._store = store
+
+    # --- commands -----------------------------------------------------------------
+
+    async def start_run(self, request_text: str, country: str | None = None, currency: str | None = None) -> RunRecord:
+        """Register a new run. Nothing executes until stream_run is called."""
+        text = request_text.strip()
+        if not text:
+            raise InvalidRunState("The hiring request is empty.")
+        record = RunRecord(
+            run_id=str(uuid.uuid4()),
+            request_text=text,
+            country=country.lower().strip() if country else None,
+            currency=currency.upper().strip() if currency else None,
+        )
+        await self._store.save(record)
+        return record
+
+    async def resume_run(self, run_id: str, answers: list[str]) -> RunRecord:
+        """Store the answers to the open questions; the next stream_run feeds them to the graph."""
+        record = await self._require(run_id)
+        if record.status != "awaiting_input":
+            raise InvalidRunState(f"Run {run_id} is '{record.status}', not waiting for answers.")
+        return await self._update(record, status="pending", pending_answers=answers, questions=[])
+
+    # --- queries ------------------------------------------------------------------
+
+    async def get_run(self, run_id: str) -> RunDetail:
+        record = await self._require(run_id)
+        snapshot = await self._graph.aget_state(self._config(run_id))
+        return RunDetail(run=record, state=to_jsonable_python(snapshot.values, fallback=str))
+
+    async def list_runs(self, limit: int = 50) -> list[RunRecord]:
+        return await self._store.list(limit)
+
+    # --- execution ----------------------------------------------------------------
+
+    async def stream_run(self, run_id: str) -> AsyncIterator[RunEvent]:
+        """Run the graph until it finishes or pauses, yielding progress events as nodes complete."""
+        record = await self._require(run_id)
+        graph_input = self._next_input(record)
+        if graph_input is _NOT_RUNNABLE:
+            yield self._event(run_id, "error", code=InvalidRunState.code,
+                              message=f"Run is '{record.status}' and cannot be streamed.")
+            return
+
+        record = await self._update(record, status="running", pending_answers=None)
+        config = self._config(run_id)
+        try:
+            async for chunk in self._graph.astream(graph_input, config, stream_mode="updates"):
+                for node, update in chunk.items():
+                    if node == "__interrupt__":
+                        payload = update[0].value
+                        await self._update(record, status="awaiting_input", questions=payload["questions"])
+                        yield self._event(run_id, "interrupt", **payload)
+                        return
+                    yield self._progress(run_id, node, update)
+        except Exception as exc:  # a node crashed: report it as a typed event, never a 500 mid-stream
+            await self._update(record, status="failed", error=f"{type(exc).__name__}: {exc}")
+            yield self._event(run_id, "error", code="run_failed", message=f"{type(exc).__name__}: {exc}")
+            return
+
+        values = (await self._graph.aget_state(config)).values
+        await self._update(record, status="completed")
+        if values.get("brief") is not None:
+            yield self._event(run_id, "brief", brief=to_jsonable_python(values["brief"]))
+        yield self._event(run_id, "done", summary=run_summary(values))
+
+    # --- helpers ------------------------------------------------------------------
+
+    def _next_input(self, record: RunRecord) -> Any:
+        if record.status == "pending" and record.pending_answers is None:
+            return initial_state(record.request_text, record.country, record.currency)
+        if record.status == "pending":
+            return Command(resume=record.pending_answers)
+        if record.status == "running":
+            return None  # continue from the last checkpoint
+        return _NOT_RUNNABLE
+
+    async def _require(self, run_id: str) -> RunRecord:
+        record = await self._store.get(run_id)
+        if record is None:
+            raise RunNotFound(f"No run with id {run_id}.")
+        return record
+
+    async def _update(self, record: RunRecord, **changes: Any) -> RunRecord:
+        updated = record.model_copy(update={**changes, "updated_at": _now()})
+        await self._store.save(updated)
+        return updated
+
+    @staticmethod
+    def _config(run_id: str) -> dict[str, Any]:
+        return {"configurable": {"thread_id": run_id}}
+
+    @staticmethod
+    def _event(run_id: str, event_type: EventType, **data: Any) -> RunEvent:
+        return RunEvent(type=event_type, run_id=run_id, data=to_jsonable_python(data, fallback=str))
+
+    def _progress(self, run_id: str, node: str, update: dict[str, Any] | None) -> RunEvent:
+        timings = (update or {}).get("timings") or [{}]
+        return self._event(
+            run_id, "progress",
+            node=node, label=PROGRESS_LABELS.get(node, node), ms=timings[-1].get("ms"),
+        )
+
+
+_NOT_RUNNABLE = object()
+
+
+def run_summary(values: dict[str, Any]) -> dict[str, Any]:
+    """Small, JSON-ready summary for the 'done' event."""
+    request = values.get("request")
+    plan = values.get("plan")
+    return to_jsonable_python(
+        {
+            "role": request.role if request else None,
+            "location": request.location if request else None,
+            "plan": plan,
+            "postings": len(values.get("postings", [])),
+            "clarify_rounds": values.get("clarify_rounds", 0),
+            "assumptions": values.get("assumptions", []),
+            "errors": [*values.get("fetch_errors", []), *values.get("errors", [])],
+        },
+        fallback=str,
+    )
