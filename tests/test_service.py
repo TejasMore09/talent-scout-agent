@@ -352,3 +352,16 @@ def test_stats_are_computed_last_and_traceable(monkeypatch: pytest.MonkeyPatch) 
         assert any(n.startswith("Outlook: ") for n in state["run_notes"])
 
     asyncio.run(scenario())
+
+
+def test_run_detail_carries_the_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(monkeypatch, [CLEAR])
+
+    async def scenario() -> None:
+        record = await service.start_run("Software Engineer, Austin")
+        [_ async for _ in service.stream_run(record.run_id)]
+        detail = await service.get_run(record.run_id)
+        assert detail.summary["country_fallback"] is False
+        assert detail.summary["fetch_attempts"] == 1 and detail.summary["postings"] == 50
+
+    asyncio.run(scenario())

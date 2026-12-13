@@ -32,6 +32,7 @@ from scout.state import (
     PayStats,
     Posting,
     PostingAnalysis,
+    PostingPay,
     RecencyStats,
     RecommendationStats,
     SalaryBucket,
@@ -417,14 +418,20 @@ def pay_stats(postings: list[Posting], country: str, requested_currency: str | N
     used: list[tuple[str, float]] = []
     periods: dict[str, list[str]] = {}
     excluded: list[str] = []
+    by_posting: dict[str, PostingPay] = {}
     for posting in disclosed:
         result = annualise(posting, floor)
         if result is None:
             excluded.append(posting.id)
+            by_posting[posting.id] = PostingPay(period=None, annual=None, used=False)
             continue
         annual, period = result
         used.append((posting.id, annual * rate))
         periods.setdefault(period, []).append(posting.id)
+        by_posting[posting.id] = PostingPay(
+            period=period, used=True,
+            annual=ev.value(f"pay.by_posting.{posting.id}.annual", round(annual * rate, 2), [posting.id]),
+        )
 
     used_ids = [pid for pid, _ in used]
     all_ids = [p.id for p in postings]
@@ -451,6 +458,7 @@ def pay_stats(postings: list[Posting], country: str, requested_currency: str | N
         fx=fx,
         note=f"based on only {len(used)} postings" if 0 < len(used) < PAY_MEDIUM else (
             "no disclosed pay" if not used else None),
+        by_posting=by_posting,
     )
 
 
@@ -480,6 +488,8 @@ def confidence_for(count: int, kind: ConfidenceKind, broadened_twice: bool = Fal
 # --- Outlook (demand-side heuristic; candidate supply is not measured) -----------------
 
 LIMITED_POSTINGS = 10
+OUTLOOK_MAX_POINTS = {"kept": 2, "share_7d": 2, "distinct_employers": 2, "pay_spread": 1}
+RATING_BANDS: dict[OutlookRating, list[int]] = {"Favourable": [0, 2], "Competitive": [3, 4], "Hard to fill": [5, 7]}
 
 
 def outlook_points(kept: int, share_7d: float, distinct_employers: int, pay_spread: float | None) -> dict[str, int]:
@@ -502,7 +512,7 @@ def outlook_rating(kept: int, share_7d: float, distinct_employers: int, pay_spre
     """
     points = outlook_points(kept, share_7d, distinct_employers, pay_spread)
     total = sum(points.values())
-    rating: OutlookRating = "Hard to fill" if total >= 5 else "Competitive" if total >= 3 else "Favourable"
+    rating = next(r for r, (low, high) in RATING_BANDS.items() if low <= total <= high)
     limited = kept < LIMITED_POSTINGS or country_fallback
     if not limited:
         basis = (f"{total}/7 demand points: {kept} postings, {share_7d:.0%} posted in the last 7 days, "
@@ -519,6 +529,7 @@ def outlook_rating(kept: int, share_7d: float, distinct_employers: int, pay_spre
         signals={"kept": kept, "share_7d": share_7d, "distinct_employers": distinct_employers,
                  "pay_spread": pay_spread},
         limited_data=limited, basis=basis,
+        max_points=dict(OUTLOOK_MAX_POINTS), rating_bands={k: list(v) for k, v in RATING_BANDS.items()},
     )
 
 

@@ -272,7 +272,8 @@ def test_every_number_is_traced_to_postings() -> None:
 
     checked = 0
     for path, number in numeric_paths(data):
-        if path in UNTRACED or number == 0 or path.startswith("outlook.points") or path == "outlook.total_points":
+        rule_constants = ("outlook.points", "outlook.max_points", "outlook.rating_bands")  # the rule, not data
+        if path in UNTRACED or number == 0 or path.startswith(rule_constants) or path == "outlook.total_points":
             continue
         assert path in stats.evidence, f"{path}={number} has no evidence"
         assert stats.evidence[path], f"{path} has empty evidence"
@@ -286,3 +287,22 @@ def test_ambiguous_ranges_are_excluded() -> None:
     stats = stats_for([posting("mixed", low=20_000, high=200_000), posting("wide", low=100_000, high=700_000)])
     assert stats.pay.excluded_implausible == 1 and stats.evidence["pay.excluded_implausible"] == ["mixed"]
     assert stats.pay.median == 400_000
+
+
+def test_each_disclosed_salary_is_annualised_per_posting() -> None:
+    stats = stats_for([posting("hourly", low=45, high=55), posting("annual", low=85_000, high=95_000),
+                       posting("tiny", low=3, high=3), posting("none")], country="us")
+    by = stats.pay.by_posting
+    assert (by["hourly"].period, by["hourly"].annual, by["hourly"].used) == ("hourly", 104_000, True)
+    assert (by["annual"].period, by["annual"].annual) == ("annual", 90_000)
+    assert (by["tiny"].period, by["tiny"].annual, by["tiny"].used) == (None, None, False)
+    assert "none" not in by
+    assert stats.evidence["pay.by_posting.hourly.annual"] == ["hourly"]
+
+
+def test_outlook_carries_its_own_scale() -> None:
+    result = outlook_rating(40, 0.3, 12, None, broadened=False, country_fallback=False)
+    assert result.max_points == {"kept": 2, "share_7d": 2, "distinct_employers": 2, "pay_spread": 1}
+    assert result.rating_bands == {"Favourable": [0, 2], "Competitive": [3, 4], "Hard to fill": [5, 7]}
+    low, high = result.rating_bands[result.rating]
+    assert low <= result.total_points <= high

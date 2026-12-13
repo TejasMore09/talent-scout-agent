@@ -462,3 +462,11 @@ def test_brief_names_the_first_searched_place_and_the_proxy() -> None:
     state: Any = {"plan": plan, "request": HiringRequest(role="Underwater Welder", location="Shimla"),
                   "fetch_log": [{"location": "Shimla"}, {"location": "Himachal Pradesh"}], "country_fallback": True}
     assert place(state) == ("Welder", "Shimla (India-wide postings used as a proxy)", "India")
+
+
+def test_one_postings_salary_is_not_an_allowed_brief_number() -> None:
+    from scout.validator import allowed_numbers
+
+    stats = big_stats()
+    single = stats.pay.by_posting["p7"].annual
+    assert single is not None and single not in allowed_numbers(stats, [])

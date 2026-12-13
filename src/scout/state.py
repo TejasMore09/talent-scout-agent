@@ -178,6 +178,14 @@ class FxConversion(BaseModel):
     source: str
 
 
+class PostingPay(BaseModel):
+    """How one posting's disclosed salary was read (so the UI can show and sort pay on one basis)."""
+
+    period: Literal["hourly", "daily", "monthly", "annual"] | None  # detected period; None if excluded
+    annual: float | None             # annualised midpoint in the reported currency; None if excluded
+    used: bool                       # True = feeds median/P25/P75; False = excluded (ambiguous/implausible)
+
+
 class PayStats(BaseModel):
     currency: str                    # local currency, or the requested one if converted
     period: Literal["annual"] = "annual"
@@ -195,6 +203,7 @@ class PayStats(BaseModel):
     distribution: list[SalaryBucket]
     fx: FxConversion | None = None
     note: str | None = None          # e.g. "based on only 5 postings"
+    by_posting: dict[str, PostingPay] = {}  # posting id -> period + annualised pay, disclosed salaries only
 
 
 class ConfidenceLevels(BaseModel):
@@ -212,6 +221,8 @@ class OutlookAssessment(BaseModel):
     signals: dict[str, float | int | None]  # kept, share_7d, distinct_employers, pay_spread
     limited_data: bool               # kept < 10 or country fallback: the guard applied
     basis: str                       # plain-language basis; the brief's reason must reflect it
+    max_points: dict[str, int] = {}  # most points each signal can give (2/2/2/1), so the UI need not copy them
+    rating_bands: dict[OutlookRating, list[int]] = {}  # rating -> [min, max] total points, e.g. "Competitive": [3, 4]
 
 
 class SkillCount(BaseModel):
@@ -375,7 +386,7 @@ CHECKPOINT_TYPES: list[tuple[str, str]] = [
     for name in (
         "HiringRequest", "ClarityCheck", "SearchPlan", "BroadenTitles", "WiderLocation", "Posting",
         "RecencyStats", "EmployerCount", "SalaryBucket", "FxConversion", "PayStats", "ConfidenceLevels",
-        "OutlookAssessment", "MarketStats", "PostingAnalysis", "BatchAnalysis", "BatchResult", "SkillCount",
+        "OutlookAssessment", "MarketStats", "PostingPay", "PostingAnalysis", "BatchAnalysis", "BatchResult", "SkillCount",
         "SeniorityStats", "RecommendationStats",
         "Insight", "Recommendations", "Outlook", "RunNotes", "MarketBrief", "SentenceFix",
     )

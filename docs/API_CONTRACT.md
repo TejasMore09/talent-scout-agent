@@ -126,6 +126,7 @@ Response `200`:
 ```json
 {
   "run": { "...": "RunRecord" },
+  "summary": { "...": "the same object as the done event's summary: role, location, plan, postings, fetch_attempts, country_fallback, clarify_rounds, assumptions, errors" },
   "request": { "raw_text": "Engineer, Texas", "role": "Engineer", "location": "Texas", "seniority": null,
                "work_mode": null, "currency": null, "country": null },
   "plan": { "title_variants": ["Software Engineer", "Software Developer"], "location": "Austin, TX",
@@ -146,7 +147,7 @@ Response `200`:
   "timings": [ { "node": "intake", "ms": 3261 }, { "node": "tools", "ms": 2168 } ]
 }
 ```
-`postings` holds only the postings kept after dedupe and the title filter. `posting_analysis` has one entry per kept posting (the LLM's reading; `source: "code"` where the LLM gave no answer). `relevant_ids` are the postings every stat is computed on: relevant AND not overseas (`null` until the batches have run). `errors` merges fetch errors and step errors. Errors: `404 run_not_found`.
+`summary` is the `done` event's summary, so the run page can read `summary.country_fallback` directly. `postings` holds only the postings kept after dedupe and the title filter. `posting_analysis` has one entry per kept posting (the LLM's reading; `source: "code"` where the LLM gave no answer). `relevant_ids` are the postings every stat is computed on: relevant AND not overseas (`null` until the batches have run). `errors` merges fetch errors and step errors. Errors: `404 run_not_found`.
 
 ```ts
 interface PostingAnalysis {
@@ -237,6 +238,11 @@ interface Stats {
     distribution: { min: number; max: number; count: number; posting_ids: string[] }[];   // 6 equal-width buckets
     fx: { from_currency: string; to_currency: string; rate: number; rate_date: string; source: string } | null;
     note: string | null;                           // "based on only N postings" (< 8) or "no disclosed pay"
+    by_posting: Record<string, {                   // posting id -> how its disclosed salary was read
+      period: "hourly" | "daily" | "monthly" | "annual" | null;   // null = excluded
+      annual: number | null;                       // annualised midpoint in `currency`; null = excluded
+      used: boolean;                               // false = excluded (ambiguous range or implausible)
+    }>;                                            // estimates-only and no-pay postings are absent
   };
   confidence: { demand: Confidence; pay: Confidence; skills: Confidence; outlook: Confidence;
                 reasons: Record<"demand" | "pay" | "skills" | "outlook", string> };
@@ -247,6 +253,8 @@ interface Stats {
     signals: { kept: number; share_7d: number; distinct_employers: number; pay_spread: number | null };
     limited_data: boolean;                         // < 10 postings or country fallback: guard applied
     basis: string;                                 // e.g. "Only 7 postings even after broadening; rating based on limited data"
+    max_points: Record<"kept" | "share_7d" | "distinct_employers" | "pay_spread", number>;  // 2 / 2 / 2 / 1
+    rating_bands: Record<"Favourable" | "Competitive" | "Hard to fill", [number, number]>;  // [min, max] total points
   };
   excluded_overseas: number;                       // jobs outside the country (Phase 4), not in any stat
   excluded_not_relevant: number;                   // another job (Phase 4), not in any stat

@@ -80,7 +80,11 @@ def _ignored(text: str, match: re.Match[str], raw: float, digits: str, unit: str
 def collect_numbers(value: Any) -> list[float]:
     """Every number in a stats object (walks models, dicts and lists; booleans are not numbers)."""
     if isinstance(value, BaseModel):
-        return collect_numbers(value.model_dump(exclude={"evidence", "as_of"}))
+        # One posting's salary (pay.by_posting) is not a market figure the brief may quote.
+        dumped = value.model_dump(exclude={"evidence", "as_of"})
+        if isinstance(dumped.get("pay"), dict):
+            dumped["pay"].pop("by_posting", None)
+        return collect_numbers(dumped)
     if isinstance(value, bool):
         return []
     if isinstance(value, int | float):

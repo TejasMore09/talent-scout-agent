@@ -78,6 +78,7 @@ class RunDetail(BaseModel):
     """A run's record plus the graph's current state (JSON-ready)."""
 
     run: RunRecord
+    summary: dict[str, Any]          # run_summary: role, location, postings, fetch_attempts, country_fallback, ...
     state: dict[str, Any]
 
 
@@ -166,7 +167,8 @@ class ScoutService:
     async def get_run(self, run_id: str) -> RunDetail:
         record = await self._require(run_id)
         snapshot = await self._graph.aget_state(self._config(run_id))
-        return RunDetail(run=record, state=to_jsonable_python(snapshot.values, fallback=str))
+        return RunDetail(run=record, summary=run_summary(snapshot.values),
+                         state=to_jsonable_python(snapshot.values, fallback=str))
 
     async def list_runs(self, limit: int = 50) -> list[RunRecord]:
         return await self._store.list(limit)
