@@ -30,9 +30,10 @@ export const CURRENCIES: readonly string[] = [
 /** Select value meaning "let the agent decide". Radix Select can't use an empty string. */
 export const AUTO = "auto";
 
-/** Example requests: one clear, one ambiguous (pauses to ask), one more clear. */
+/** Example requests: clear, ambiguous (pauses to ask), clear, and a scarce niche role. */
 export const EXAMPLE_REQUESTS: readonly string[] = [
   "Data Analyst, Bangalore",
   "Engineer, Texas",
   "Product Manager, London",
+  "Underwater Welder, Kochi",
 ];

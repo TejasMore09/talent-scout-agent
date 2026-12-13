@@ -2,8 +2,8 @@
  * TypeScript view of docs/API_CONTRACT.md: the single source of truth for every shape
  * the frontend exchanges with the FastAPI backend.
  *
- * `Stats` and `SkillCount` are provisional until backend Phases 3–4. Keep every
- * contract type in this one file so a contract change is a one-file edit.
+ * `SkillCount` is provisional until backend Phase 4. Keep every contract type in this
+ * one file so a contract change is a one-file edit.
  */
 
 // ---------- Runs ----------
@@ -61,6 +61,26 @@ export interface SearchPlan {
   country_code: string;
   max_days_old: number;
   target_postings: number;
+  seniority?: string | null; // what the user asked for; never used as a search term
+  work_mode?: string | null;
+}
+
+/** One search attempt (the first search, then at most 2 broadens). */
+export interface FetchAttempt {
+  attempt: number; // 1..3; a country-wide fallback reuses its attempt number
+  scope: "local" | "country"; // "country" = searched the whole country as a proxy
+  titles: string[];
+  location: string | null; // "" for a country-scope attempt
+  country: string | null;
+  max_days_old: number | null;
+  model_calls: { what: string; pages: number }[]; // searches the model chose
+  fetched_by_code: string[]; // planned titles the model skipped, searched by code instead
+  fetched: number;
+  new_unique: number;
+  dropped_by_title: number;
+  kept: number; // running total of kept postings after this attempt
+  available: Record<string, number>; // Adzuna's total count per search
+  errors: string[];
 }
 
 /** One clarifying question and the answer the user gave ("" = skipped). */
@@ -92,33 +112,81 @@ export interface Posting {
 
 export type Confidence = "High" | "Medium" | "Low";
 
-/** One bucket of the disclosed-salary histogram. */
+export type OutlookRating = "Favourable" | "Competitive" | "Hard to fill";
+
+/** One bucket of the disclosed-salary histogram (annualised, in `pay.currency`). */
 export interface SalaryBucket {
   min: number;
   max: number;
   count: number;
+  posting_ids: string[];
 }
 
-/**
- * Numbers computed in code from the postings. PROVISIONAL until backend Phases 3–4:
- * field names are kept, more fields may be added.
- */
+export type PayPeriod = "hourly" | "daily" | "monthly" | "annual";
+
+/** A dated currency conversion, present when the user asked for a non-local currency. */
+export interface FxConversion {
+  from_currency: string;
+  to_currency: string;
+  rate: number; // multiply local amounts by this
+  rate_date: string;
+  source: string; // e.g. "ECB"
+}
+
+export interface PayStats {
+  currency: string; // local currency, or the requested one if converted
+  period: "annual";
+  disclosed_count: number; // employer-disclosed salaries (Adzuna estimates never count)
+  predicted_only_count: number; // only Adzuna's estimate: counted, never used
+  no_pay_count: number;
+  disclosure_share: number; // disclosed / all postings (0..1)
+  used_count: number; // disclosed with a plausible amount: feeds median/P25/P75
+  excluded_implausible: number; // ambiguous range (max > 8x min) or implausible amount
+  periods: Partial<Record<PayPeriod, number>>; // detected period of the used salaries
+  median: number | null;
+  p25: number | null;
+  p75: number | null;
+  spread: number | null; // p75 / p25
+  distribution: SalaryBucket[]; // 6 equal-width buckets
+  fx: FxConversion | null;
+  note: string | null; // "based on only N postings" or "no disclosed pay"
+}
+
+export type ConfidenceKind = "demand" | "pay" | "skills" | "outlook";
+
+export type OutlookSignal = "kept" | "share_7d" | "distinct_employers" | "pay_spread";
+
+/** Demand-side hiring outlook (candidate supply is not measured). */
+export interface OutlookAssessment {
+  rating: OutlookRating;
+  total_points: number; // 0..7
+  points: Record<OutlookSignal, number>;
+  signals: { kept: number; share_7d: number; distinct_employers: number; pay_spread: number | null };
+  limited_data: boolean; // < 10 postings or country fallback: the low-evidence guard applied
+  basis: string; // plain-language basis; show verbatim
+}
+
+/** Every number computed in code from the postings (backend compute_stats, Phase 3). */
 export interface Stats {
-  postings_fetched: number;
-  postings_relevant: number;
-  recency: { le_7d: number; le_14d: number; le_30d: number };
-  top_employers: { name: string; count: number }[];
-  pay: {
-    currency: string;
-    period: "annual";
-    disclosed_count: number;
-    disclosure_share: number; // 0..1
-    median: number | null;
-    p25: number | null;
-    p75: number | null;
-    distribution: SalaryBucket[];
+  as_of: string; // "now" used for recency (ISO)
+  postings_fetched: number; // raw, across attempts (see fetch_log)
+  postings_relevant: number; // postings the stats are computed on
+  recency: {
+    le_7d: number; // cumulative: le_7d ⊂ le_14d ⊂ le_30d
+    le_14d: number;
+    le_30d: number;
+    older: number;
+    unknown_date: number;
+    share_7d: number; // le_7d / dated postings (0..1)
   };
-  confidence: { demand: Confidence; pay: Confidence; skills: Confidence };
+  top_employers: { name: string; count: number; posting_ids: string[] }[]; // top 5
+  distinct_employers: number;
+  unknown_employer: number;
+  pay: PayStats;
+  confidence: Record<ConfidenceKind, Confidence> & { reasons: Record<ConfidenceKind, string> };
+  outlook: OutlookAssessment;
+  /** Number path → posting ids behind it, e.g. "pay.median", "recency.le_7d", "top_employers.0.count". */
+  evidence: Record<string, string[]>;
 }
 
 /** PROVISIONAL. count = postings mentioning the skill; share = count / relevant postings (0..1). */
@@ -127,8 +195,6 @@ export interface SkillCount {
   count: number;
   share: number;
 }
-
-export type OutlookRating = "Favourable" | "Competitive" | "Hard to fill";
 
 export interface Insight {
   finding: string;
@@ -165,7 +231,8 @@ export interface RunDetail {
   plan: SearchPlan | null;
   qa_log: QaPair[];
   assumptions: string[];
-  postings: Posting[];
+  postings: Posting[]; // kept after dedupe and the title filter
+  fetch_log: FetchAttempt[];
   stats: Stats | null;
   skills: SkillCount[];
   brief: MarketBrief | null;
@@ -180,6 +247,7 @@ export interface ProgressData {
   node: string; // graph node name; unknown nodes are rendered by label
   label: string; // human-readable text, e.g. "Search planned"
   ms: number; // how long the step took
+  detail?: string | null; // the step's main run note, shown under the label
 }
 
 export interface InterruptData {
@@ -196,6 +264,8 @@ export interface RunSummary {
   location: string;
   plan: SearchPlan | null;
   postings: number;
+  fetch_attempts: number;
+  country_fallback: boolean; // country-wide postings stand in for the local market
   clarify_rounds: number;
   assumptions: string[];
   errors: string[];

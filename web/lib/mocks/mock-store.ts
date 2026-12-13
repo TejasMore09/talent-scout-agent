@@ -5,7 +5,7 @@
 import type { NodeTiming, QaPair, RunRecord } from "@/lib/api/types";
 
 /** Which scripted path a mock run follows. */
-export type MockScenario = "clear" | "clarify" | "failure";
+export type MockScenario = "clear" | "clarify" | "scarce" | "failure";
 
 /** What a clarifying question asks about, so its answer can be applied. */
 export type QuestionKind = "role" | "seniority" | "location";
@@ -31,7 +31,8 @@ export interface StoredRun {
   timings: NodeTiming[];
 }
 
-const STORAGE_KEY = "scout-mock-runs-v1";
+/** Bump the version when the seed runs change, so browsers reseed. */
+const STORAGE_KEY = "scout-mock-runs-v2";
 
 /** Used during server rendering and when localStorage is unavailable. */
 let memoryStore: Record<string, StoredRun> | null = null;
@@ -87,11 +88,25 @@ const FULL_TIMINGS: NodeTiming[] = [
   { node: "fetch_agent", ms: 1490 },
   { node: "tools", ms: 2168 },
   { node: "collect_postings", ms: 34 },
+  { node: "compute_stats", ms: 21 },
   { node: "analyse_batch", ms: 2410 },
   { node: "merge_analysis", ms: 8 },
-  { node: "compute_stats", ms: 21 },
   { node: "write_brief", ms: 3920 },
   { node: "render", ms: 6 },
+];
+
+/** A run that broadened twice before falling back to country-wide postings. */
+const SCARCE_TIMINGS: NodeTiming[] = [
+  ...FULL_TIMINGS.slice(0, 6),
+  { node: "broaden", ms: 3 },
+  { node: "fetch_agent", ms: 1380 },
+  { node: "tools", ms: 1928 },
+  { node: "collect_postings", ms: 34 },
+  { node: "broaden", ms: 2 },
+  { node: "fetch_agent", ms: 1270 },
+  { node: "tools", ms: 1688 },
+  { node: "collect_postings", ms: 34 },
+  ...FULL_TIMINGS.slice(6),
 ];
 
 function record(fields: Partial<RunRecord> & Pick<RunRecord, "run_id" | "request_text">): RunRecord {
@@ -167,6 +182,38 @@ function seedRuns(): Record<string, StoredRun> {
       qaLog: [],
       assumptions: [],
       timings: FULL_TIMINGS.slice(0, 2),
+    },
+    {
+      record: record({
+        run_id: "e5b81c3f-7d24-4a9e-9f60-3c8d1a2b4e57",
+        request_text: "Underwater Welder, Kochi",
+        created_at: "2026-12-13T18:03:12.000Z",
+        updated_at: "2026-12-13T18:03:49.000Z",
+      }),
+      scenario: "scarce",
+      resolved: { role: "Underwater Welder", location: "Kochi" },
+      round: 0,
+      pendingQuestions: [],
+      qaLog: [],
+      assumptions: [],
+      timings: SCARCE_TIMINGS,
+    },
+    {
+      record: record({
+        run_id: "a7d2e9f4-5c18-4b6a-8e3d-9f0b2c4a6e18",
+        request_text: "Product Manager, London",
+        country: "gb",
+        currency: "EUR",
+        created_at: "2026-12-12T09:31:40.000Z",
+        updated_at: "2026-12-12T09:32:05.000Z",
+      }),
+      scenario: "clear",
+      resolved: { role: "Product Manager", location: "London" },
+      round: 0,
+      pendingQuestions: [],
+      qaLog: [],
+      assumptions: [],
+      timings: FULL_TIMINGS,
     },
     {
       record: record({
