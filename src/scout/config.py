@@ -11,18 +11,34 @@ from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+ADZUNA_COUNTRIES = [
+    "at", "au", "be", "br", "ca", "ch", "de", "es", "fr", "gb",
+    "in", "it", "mx", "nl", "nz", "pl", "sg", "us", "za",
+]
+
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # env_ignore_empty: a key written as `KEY=` in .env falls back to its default (e.g. None).
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", env_ignore_empty=True
+    )
 
     # LLM (Gemini via langchain-google-genai). Model names come from .env, never hardcoded in nodes.
     google_api_key: SecretStr | None = None
     llm_model: str = "gemini-flash-latest"
     llm_fallback_model: str | None = None
+    max_llm_concurrency: int = 4    # cap on parallel LLM calls (Send batches)
 
     # Adzuna jobs API
     adzuna_app_id: str | None = None
     adzuna_app_key: SecretStr | None = None
     adzuna_default_country: str = "in"
+    adzuna_countries: list[str] = ADZUNA_COUNTRIES  # countries Adzuna serves; others are rejected
+    adzuna_cache_ttl_seconds: int = 3600            # reuse identical Adzuna responses for 1 hour
+
+    # Persistence and API
+    database_url: SecretStr | None = None           # Neon Postgres; needed from Phase 6 (API)
+    web_origin: str = "http://localhost:3000"       # the only origin CORS allows
 
     # Agent behaviour
     min_postings: int = 20          # below this, the graph broadens the search

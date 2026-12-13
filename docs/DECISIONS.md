@@ -13,3 +13,5 @@ One line per decision: date, decision, why. This feeds the write-up.
 | 2026-12-13 | Pay and demand stats come only from individual postings; no Adzuna `/histogram` or `/history` endpoints | The assessment forbids using an off-the-shelf salary product as the core. |
 | 2026-12-13 | Relevance: cheap title filter in code first, then the batch LLM marks relevance; drops logged at each step | Cheap, explainable filtering. The LLM judges only the ambiguous cases, and counts stay in code. |
 | 2026-12-13 | Pay in the search country's local currency, annualised; convert only on explicit request using a dated FX table | One currency and period, as the brief requires, without an FX API dependency. |
+| 2026-12-13 | Switch to a full stack: FastAPI + Postgres (Neon, `AsyncPostgresSaver`) + Next.js | Production-grade delivery: a paused run survives restarts, and the CSM-facing UI is a real web app. |
+| 2026-12-13 | `env_ignore_empty=True` in settings; Adzuna country allowlist and cache TTL in config | `KEY=` in .env means "use the default". Config is the single source for the supported countries and cache lifetime. |

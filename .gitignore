@@ -2,12 +2,14 @@
 .env
 .env.*
 !.env.example
+web/.env*.local
 
 # private assignment material - never commit
 .private/
 *.pdf
 README_FIRST.md
 docs/PROMPTS.md
+commit_msg.txt
 
 # python
 __pycache__/
@@ -20,6 +22,12 @@ venv/
 *.egg-info/
 dist/
 build/
+
+# node / next
+node_modules/
+web/.next/
+web/out/
+.vercel
 
 # editors / OS
 .vscode/
