@@ -8,7 +8,32 @@ from typing import Any
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from pydantic import BaseModel
 
-from scout.state import BroadenTitles, ClarityCheck, HiringRequest, SearchPlan, WiderLocation
+from scout.state import (
+    BatchAnalysis,
+    BroadenTitles,
+    ClarityCheck,
+    HiringRequest,
+    MarketBrief,
+    PostingAnalysis,
+    SearchPlan,
+    SentenceFix,
+    WiderLocation,
+)
+
+BatchFn = Callable[[str], BatchAnalysis | None]
+
+
+def batch_ids(user: str) -> list[str]:
+    """The posting ids in an analysis batch prompt ("[id] title | company | location" lines)."""
+    return re.findall(r"^\[(.+?)\] ", user, flags=re.MULTILINE)
+
+
+def analyse_all(user: str) -> BatchAnalysis:
+    """Default batch answer: every posting relevant, in-country, mid level, asks for SQL and Python."""
+    return BatchAnalysis(postings=[
+        PostingAnalysis(id=pid, relevant=True, overseas=False, seniority_level="mid", skills=["SQL", "python"])
+        for pid in batch_ids(user)
+    ])
 
 
 class ScriptedLLM:
@@ -21,16 +46,30 @@ class ScriptedLLM:
         request: HiringRequest,
         broaden_titles: BroadenTitles | None = None,
         wider: WiderLocation | None = None,
+        batch: BatchFn = analyse_all,
+        brief: MarketBrief | None = None,
+        fixes: list[str] | None = None,
     ) -> None:
         self.clarity = list(clarity)   # one verdict per assess_clarity call; the last one repeats
         self.plan = plan
         self.request = request
         self.broaden_titles = broaden_titles
         self.wider = wider
+        self.batch = batch            # answers BatchAnalysis from the prompt (sees the posting ids)
+        self.brief = brief            # None = the LLM gives no brief (code writes the template)
+        self.fixes = list(fixes or [])  # SentenceFix answers, in order
         self.calls: list[str] = []
+        self.prompts: dict[str, list[str]] = {}
 
     async def __call__(self, schema: type[BaseModel], system: str, user: str) -> BaseModel | None:
         self.calls.append(schema.__name__)
+        self.prompts.setdefault(schema.__name__, []).append(user)
+        if schema is BatchAnalysis:
+            return self.batch(user)
+        if schema is MarketBrief:
+            return self.brief
+        if schema is SentenceFix:
+            return SentenceFix(sentence=self.fixes.pop(0)) if self.fixes else None
         answers: dict[type[BaseModel], BaseModel | None] = {
             HiringRequest: self.request,
             SearchPlan: self.plan,

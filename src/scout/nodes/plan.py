@@ -60,8 +60,8 @@ async def plan_search(state: AgentState) -> dict[str, Any]:
     update["search_titles"] = plan.title_variants  # attempt 1 searches every variant
     update["fetch_attempt"] = 1
     update["run_notes"] = [
-        f"Search plan: {', '.join(plan.title_variants)} in {plan.location or '(anywhere)'} "
-        f"({plan.country_code}), last {plan.max_days_old} days"
+        (f"Search plan: {', '.join(plan.title_variants)} in {plan.location or '(anywhere)'} "
+         f"({plan.country_code}), last {plan.max_days_old} days")
     ]
     return update
 

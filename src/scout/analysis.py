@@ -3,15 +3,24 @@
 Phase 2: title normalisation, the title pre-filter, dedupe, pay-disclosure counts and
 the broaden decision. Phase 3: recency, employers, salary statistics, confidence, the
 outlook rule, and `build_stats`, which records the posting ids behind every number.
+Phase 4: relevance/overseas exclusion, the skill alias merge and counts, seniority share,
+and the recommendations (title, salary band, lead skills).
 """
 
 import re
 import statistics
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
 from typing import Literal, TypeVar
 
-from scout.config import ANNUAL_PAY_FLOOR, COUNTRY_CURRENCY, FX_PER_EUR, FX_RATES_DATE, FX_RATES_SOURCE
+from scout.config import (
+    ANNUAL_PAY_FLOOR,
+    COUNTRY_CURRENCY,
+    FX_PER_EUR,
+    FX_RATES_DATE,
+    FX_RATES_SOURCE,
+)
 from scout.state import (
     Confidence,
     ConfidenceLevels,
@@ -22,8 +31,13 @@ from scout.state import (
     OutlookRating,
     PayStats,
     Posting,
+    PostingAnalysis,
     RecencyStats,
+    RecommendationStats,
     SalaryBucket,
+    SeniorityLevel,
+    SeniorityStats,
+    SkillCount,
 )
 
 # Words that describe the level, not the job. Never searched; kept for analysis instead.
@@ -274,7 +288,7 @@ def employer_stats(postings: list[Posting], ev: Evidence, top_n: int = 5) -> tup
             unknown.append(posting.id)
             continue
         key = employer_key(posting.company)
-        name, ids = groups.setdefault(key, (posting.company.strip(), []))
+        _, ids = groups.setdefault(key, (posting.company.strip(), []))  # first spelling seen is the name
         ids.append(posting.id)
     ranked = sorted(groups.values(), key=lambda item: (-len(item[1]), item[0].lower()))
     top = [
@@ -508,24 +522,262 @@ def outlook_rating(kept: int, share_7d: float, distinct_employers: int, pay_spre
     )
 
 
+# =============================================================================
+# Phase 4: relevance, skills, seniority, recommendations
+# =============================================================================
+
+# --- Seniority ---------------------------------------------------------------------
+
+_LEVEL_WORDS: dict[SeniorityLevel, frozenset[str]] = {
+    "intern": frozenset({"intern", "interns", "internship", "trainee", "apprentice"}),
+    "junior": frozenset({"junior", "jr", "fresher", "freshers", "graduate", "grad", "entry", "entry-level",
+                         "beginner", "associate"}),
+    "mid": frozenset({"mid", "mid-level", "intermediate", "experienced"}),
+    "senior": frozenset({"senior", "sr", "lead", "principal", "staff", "head", "expert"}),
+}
+
+
+def level_for_word(text: str) -> SeniorityLevel | None:
+    """Map the user's seniority words to a level ("fresher" -> junior, "lead" -> senior); None if unknown."""
+    words = {_word_key(w) for w in _LEVEL_PHRASES.sub(lambda m: m.group(0).replace(" ", "-"), text).split()}
+    for level in ("intern", "junior", "senior", "mid"):
+        if words & _LEVEL_WORDS[level]:
+            return level
+    return None
+
+
+def seniority_from_title(title: str) -> SeniorityLevel:
+    """Code fallback when the LLM gave no answer: read the level from title words only."""
+    level = level_for_word(title.replace("-", " ").replace("Sr.", "Sr"))
+    return "junior" if level is None and re.search(r"\b(I|1)\b", title) else (level or "unknown")
+
+
+def fallback_analysis(posting: Posting) -> PostingAnalysis:
+    """Used when the LLM fails or skips a posting: it passed the title filter, so count it as
+    relevant and in-country; level from the title; no skills read."""
+    return PostingAnalysis(id=posting.id, relevant=True, overseas=False,
+                           seniority_level=seniority_from_title(posting.title), skills=[], source="code")
+
+
+# --- Relevance -----------------------------------------------------------------------
+
+
+def split_by_relevance(postings: list[Posting], analysis: Mapping[str, PostingAnalysis] | None
+                       ) -> tuple[list[Posting], list[str], list[str]]:
+    """(postings to compute stats on, overseas ids, not-relevant ids). Unanalysed postings count as relevant."""
+    if analysis is None:
+        return postings, [], []
+    kept, overseas, unrelated = [], [], []
+    for posting in postings:
+        item = analysis.get(posting.id)
+        if item is not None and item.overseas:
+            overseas.append(posting.id)
+        elif item is not None and not item.relevant:
+            unrelated.append(posting.id)
+        else:
+            kept.append(posting)
+    return kept, overseas, unrelated
+
+
+# --- Skills ----------------------------------------------------------------------------
+
+# Spellings of the same skill, keyed by normalised spelling -> canonical name.
+SKILL_ALIASES: dict[str, str] = {
+    "ms excel": "Excel", "microsoft excel": "Excel", "advanced excel": "Excel", "excel": "Excel",
+    "powerbi": "Power BI", "power bi": "Power BI", "microsoft power bi": "Power BI", "ms power bi": "Power BI",
+    "js": "JavaScript", "javascript": "JavaScript", "ts": "TypeScript", "typescript": "TypeScript",
+    "k8s": "Kubernetes", "kubernetes": "Kubernetes",
+    "postgres": "PostgreSQL", "postgresql": "PostgreSQL", "postgre sql": "PostgreSQL",
+    "react": "React", "react.js": "React", "reactjs": "React", "react js": "React",
+    "node": "Node.js", "node.js": "Node.js", "nodejs": "Node.js", "node js": "Node.js",
+    "gcp": "Google Cloud", "google cloud platform": "Google Cloud", "google cloud": "Google Cloud",
+    "aws": "AWS", "amazon web services": "AWS", "azure": "Azure", "microsoft azure": "Azure",
+    "ml": "Machine Learning", "machine learning": "Machine Learning",
+    "ai": "AI", "artificial intelligence": "AI", "genai": "Generative AI", "generative ai": "Generative AI",
+    "llm": "LLMs", "llms": "LLMs", "large language models": "LLMs",
+    "sql": "SQL", "mysql": "MySQL", "ms sql": "SQL Server", "mssql": "SQL Server", "sql server": "SQL Server",
+    "python": "Python", "python3": "Python", "golang": "Go", "go": "Go", "c#": "C#", "c++": "C++",
+    "tableau": "Tableau", "git": "Git", "github": "GitHub", "docker": "Docker",
+    "ci/cd": "CI/CD", "cicd": "CI/CD", "ci cd": "CI/CD",
+    "rest": "REST APIs", "rest api": "REST APIs", "rest apis": "REST APIs", "restful apis": "REST APIs",
+    "statistics": "Statistics", "statistical analysis": "Statistics",
+    "data visualisation": "Data Visualization", "data visualization": "Data Visualization",
+    "mig": "MIG welding", "mig welding": "MIG welding", "tig": "TIG welding", "tig welding": "TIG welding",
+    "arc welding": "Arc welding", "smaw": "Arc welding", "gtaw": "TIG welding", "gmaw": "MIG welding",
+}
+MAX_SKILL_LENGTH = 40
+
+
+def skill_key(raw: str) -> str:
+    """Normalised spelling: lowercase, single spaces, surrounding punctuation removed."""
+    return " ".join(raw.lower().strip(" .,;:-*•\"'()").split())
+
+
+def canonical_skill_names(analyses: Iterable[PostingAnalysis]) -> dict[str, str]:
+    """Normalised spelling -> display name: the alias if known, else the most common spelling seen."""
+    spellings: dict[str, Counter[str]] = {}
+    for item in analyses:
+        for raw in item.skills:
+            key = skill_key(raw)
+            if key and len(key) <= MAX_SKILL_LENGTH:
+                spellings.setdefault(SKILL_ALIASES.get(key, key), Counter())[raw.strip()] += 1
+    names = {}
+    for key, counter in spellings.items():
+        names[key] = key if key in SKILL_ALIASES.values() else display_spelling(counter)
+    return names
+
+
+def display_spelling(spellings: Counter[str]) -> str:
+    """Most common spelling, preferring one with capitals ("Reporting" over "reporting"); an
+    all-lowercase name gets a capital first letter ("data governance" -> "Data governance")."""
+    best = max(spellings, key=lambda s: (spellings[s], s != s.lower(), s))
+    return best if best != best.lower() else best[:1].upper() + best[1:]
+
+
+def merge_skill_aliases(analyses: list[PostingAnalysis]) -> list[PostingAnalysis]:
+    """Each posting's skills under their canonical names, each skill once per posting."""
+    names = canonical_skill_names(analyses)
+    merged = []
+    for item in analyses:
+        seen: list[str] = []
+        for raw in item.skills:
+            key = skill_key(raw)
+            name = names.get(SKILL_ALIASES.get(key, key))
+            if name and name not in seen:
+                seen.append(name)
+        merged.append(item.model_copy(update={"skills": seen}))
+    return merged
+
+
+def skill_stats(postings: list[Posting], analysis: Mapping[str, PostingAnalysis], ev: Evidence,
+                top_n: int = 10) -> tuple[list[SkillCount], int]:
+    """(top skills with counts, postings with at least one skill). Counted once per posting."""
+    by_skill: dict[str, list[str]] = {}
+    with_skills: list[str] = []
+    for posting in postings:
+        item = analysis.get(posting.id)
+        if item is None or not item.skills:
+            continue
+        with_skills.append(posting.id)
+        for skill in dict.fromkeys(item.skills):
+            by_skill.setdefault(skill, []).append(posting.id)
+    ranked = sorted(by_skill.items(), key=lambda kv: (-len(kv[1]), kv[0].lower()))[:top_n]
+    total = len(postings)
+    top = []
+    for i, (skill, ids) in enumerate(ranked):
+        count = ev.count(f"skills.{i}.count", ids)
+        top.append(SkillCount(skill=skill, count=count,
+                              share=ev.value(f"skills.{i}.share", round(count / total, 4), ids),
+                              posting_ids=ids))
+    return top, ev.count("postings_with_skills", with_skills)
+
+
+# --- Seniority share ---------------------------------------------------------------------
+
+
+def seniority_stats(postings: list[Posting], analysis: Mapping[str, PostingAnalysis], requested: str | None,
+                    ev: Evidence) -> SeniorityStats | None:
+    """Share of relevant postings at the level the user asked for (None if no level was asked)."""
+    level = level_for_word(requested) if requested else None
+    if level is None or not postings:
+        return None
+    by_level: dict[str, list[str]] = {name: [] for name in ("intern", "junior", "mid", "senior", "unknown")}
+    for posting in postings:
+        item = analysis.get(posting.id)
+        found = item.seniority_level if item else seniority_from_title(posting.title)
+        by_level[found].append(posting.id)
+    matched = by_level[level]
+    counts = {name: ev.count(f"seniority.counts.{name}", ids) for name, ids in by_level.items()}
+    share = round(len(matched) / len(postings), 4)
+    return SeniorityStats(
+        requested=requested or "", level=level, counts=counts,
+        matched=ev.count("seniority.matched", matched),
+        share_requested=ev.value("seniority.share_requested", share, matched) if matched else 0.0,
+    )
+
+
+# --- Recommendations ------------------------------------------------------------------------
+
+_TITLE_SUFFIX = re.compile(r"\s*([-–—|:]|\(|\[|,).*$")
+
+
+def normalise_title(title: str) -> str:
+    """"Sr. Data Analyst - Bangalore (Hybrid)" -> "Data Analyst": seniority words and suffixes removed."""
+    cut = _TITLE_SUFFIX.sub("", title).strip() or title
+    stripped = strip_seniority_words([cut])
+    return " ".join((stripped[0] if stripped else cut).split())
+
+
+def recommended_title(postings: list[Posting], ev: Evidence) -> tuple[str | None, int]:
+    """The most common normalised title; ties go to the shorter title, then alphabetical."""
+    groups: dict[str, tuple[Counter[str], list[str]]] = {}
+    for posting in postings:
+        name = normalise_title(posting.title)
+        spellings, ids = groups.setdefault(name.lower(), (Counter(), []))
+        spellings[name] += 1
+        ids.append(posting.id)
+    if not groups:
+        return None, 0
+    key = min(groups, key=lambda k: (-len(groups[k][1]), len(k), k))
+    spellings, ids = groups[key]
+    return spellings.most_common(1)[0][0], ev.count("recommendation.job_title_count", ids)
+
+
+def round_band(low: float, high: float, currency: str) -> tuple[float, float, str]:
+    """Round P25-P75 for a job ad: INR in lakhs (one decimal), others to 1k (5k above 100k)."""
+    if currency == "INR":
+        lo, hi = round(low / 1e5, 1), round(high / 1e5, 1)
+        text = f"INR {lo:.1f} lakh" if lo == hi else f"INR {lo:.1f}–{hi:.1f} lakh"
+        return lo * 1e5, hi * 1e5, f"{text} per year"
+    step = 5_000 if high >= 100_000 else 1_000
+    lo, hi = round(low / step) * step, round(high / step) * step
+    text = f"{currency} {lo / 1000:,.0f}k" if lo == hi else f"{currency} {lo / 1000:,.0f}k–{hi / 1000:,.0f}k"
+    return float(lo), float(hi), f"{text} per year"
+
+
+def recommendation_stats(postings: list[Posting], pay: PayStats, pay_confidence: Confidence,
+                         skills: list[SkillCount], ev: Evidence) -> RecommendationStats:
+    """Title, salary band and lead skills, all from computed numbers (the LLM only copies them)."""
+    title, title_count = recommended_title(postings, ev)
+    low = high = band = None
+    if pay.p25 is not None and pay.p75 is not None:
+        used_ids = ev.paths.get("pay.median", [])
+        low, high, band = round_band(pay.p25, pay.p75, pay.currency)
+        ev.value("recommendation.salary_low", low, used_ids)
+        ev.value("recommendation.salary_high", high, used_ids)
+        if pay_confidence == "Low":
+            band += f" (low confidence: {pay.used_count} postings)"
+    lead = [s.skill for s in skills if s.count >= 2][:5]
+    return RecommendationStats(job_title=title, job_title_count=title_count, salary_band=band,
+                               salary_low=low, salary_high=high, lead_skills=lead)
+
+
 # --- All stats ---------------------------------------------------------------------
 
 
 def build_stats(postings: list[Posting], country: str, requested_currency: str | None, as_of: datetime,
-                fetch_attempt: int, country_fallback: bool, postings_fetched: int) -> MarketStats:
-    """Every number for the brief, each with the posting ids behind it (MarketStats.evidence)."""
+                fetch_attempt: int, country_fallback: bool, postings_fetched: int,
+                analysis: Mapping[str, PostingAnalysis] | None = None,
+                requested_seniority: str | None = None) -> MarketStats:
+    """Every number for the brief, each with the posting ids behind it (MarketStats.evidence).
+
+    With `analysis` (Phase 4), overseas and not-relevant postings are excluded from every stat
+    and counted; without it, all kept postings are used.
+    """
     ev = Evidence()
+    postings, overseas, unrelated = split_by_relevance(postings, analysis)
     all_ids = [p.id for p in postings]
     relevant = ev.count("postings_relevant", all_ids)
     recency = recency_stats(postings, as_of, ev)
     top, distinct, unknown = employer_stats(postings, ev)
     pay = pay_stats(postings, country, requested_currency, ev)
+    skills, with_skills = skill_stats(postings, analysis or {}, ev)
 
     broadened = fetch_attempt > 1
     twice = fetch_attempt - 1 >= 2
     demand, demand_why = confidence_for(relevant, "demand", twice, country_fallback)
     pay_level, pay_why = confidence_for(pay.used_count, "pay", twice, country_fallback)
-    skills, skills_why = confidence_for(relevant, "skills", twice, country_fallback)
+    skills_level, skills_why = confidence_for(with_skills, "skills", twice, country_fallback)
     outlook_level, outlook_why = confidence_for(relevant, "outlook", twice, country_fallback)
     outlook = outlook_rating(relevant, recency.share_7d, distinct, pay.spread, broadened, country_fallback)
     for name in ("kept", "share_7d", "distinct_employers", "pay_spread"):
@@ -538,9 +790,14 @@ def build_stats(postings: list[Posting], country: str, requested_currency: str |
         as_of=as_of, postings_fetched=postings_fetched, postings_relevant=relevant,
         recency=recency, top_employers=top, distinct_employers=distinct, unknown_employer=unknown, pay=pay,
         confidence=ConfidenceLevels(
-            demand=demand, pay=pay_level, skills=skills, outlook=outlook_level,
+            demand=demand, pay=pay_level, skills=skills_level, outlook=outlook_level,
             reasons={"demand": demand_why, "pay": pay_why, "skills": skills_why, "outlook": outlook_why},
         ),
         outlook=outlook,
+        excluded_overseas=ev.count("excluded_overseas", overseas),
+        excluded_not_relevant=ev.count("excluded_not_relevant", unrelated),
+        skills=skills, postings_with_skills=with_skills,
+        seniority=seniority_stats(postings, analysis or {}, requested_seniority, ev),
+        recommendation=recommendation_stats(postings, pay, pay_level, skills, ev),
         evidence=ev.paths,
     )

@@ -15,7 +15,13 @@ from scout.config import get_settings
 from scout.log_utils import timed_node
 from scout.nodes.collect import quoted, titles_tried
 from scout.prompts import BROADEN_TITLES_SYSTEM, WIDER_LOCATION_SYSTEM
-from scout.state import AgentState, BroadenTitles, HiringRequest, SearchPlan, WiderLocation
+from scout.state import (
+    AgentState,
+    BroadenTitles,
+    HiringRequest,
+    SearchPlan,
+    WiderLocation,
+)
 
 LONGEST_DAYS = 90  # Adzuna max_days_old we widen to
 

@@ -15,11 +15,14 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 from pydantic_core import to_jsonable_python
 
+from scout.config import get_settings
+from scout.nodes.render import brief_document
 from scout.state import initial_state
 
 RunStatus = Literal["pending", "running", "awaiting_input", "completed", "failed"]
@@ -35,7 +38,11 @@ PROGRESS_LABELS: dict[str, str] = {
     "tools": "Postings fetched",
     "collect_postings": "Postings merged",
     "broaden": "Search broadened",
+    "analyse_batch": "Batch analysed",
+    "merge_analysis": "Analysis merged",
     "compute_stats": "Market numbers computed",
+    "write_brief": "Brief written",
+    "render": "Brief rendered",
 }
 
 
@@ -90,6 +97,17 @@ class RunNotFound(ServiceError):
 
 class InvalidRunState(ServiceError):
     code = "invalid_run_state"
+
+
+class BriefNotReady(ServiceError):
+    code = "brief_not_ready"
+
+
+class BriefExport(BaseModel):
+    """A finished brief, ready to download."""
+
+    document: dict[str, Any]         # brief.json: {"brief": MarketBrief, "stats": MarketStats}
+    markdown: str                    # brief.md
 
 
 class RunStore(Protocol):
@@ -153,6 +171,15 @@ class ScoutService:
     async def list_runs(self, limit: int = 50) -> list[RunRecord]:
         return await self._store.list(limit)
 
+    async def export_brief(self, run_id: str) -> BriefExport:
+        """The finished brief as brief.json (brief + stats) and brief.md."""
+        await self._require(run_id)
+        values = (await self._graph.aget_state(self._config(run_id))).values
+        if values.get("brief") is None:
+            raise BriefNotReady(f"Run {run_id} has no brief yet.")
+        return BriefExport(document=brief_document(values["brief"], values.get("stats")),
+                           markdown=values.get("brief_markdown") or "")
+
     # --- execution ----------------------------------------------------------------
 
     async def stream_run(self, run_id: str) -> AsyncIterator[RunEvent]:
@@ -175,7 +202,7 @@ class ScoutService:
                         yield self._event(run_id, "interrupt", **payload)
                         return
                     yield self._progress(run_id, node, update)
-        except Exception as exc:  # a node crashed: report it as a typed event, never a 500 mid-stream
+        except Exception as exc:  # noqa: BLE001 - a node crashed: report it as a typed event, never a 500 mid-stream
             await self._update(record, status="failed", error=f"{type(exc).__name__}: {exc}")
             yield self._event(run_id, "error", code="run_failed", message=f"{type(exc).__name__}: {exc}")
             return
@@ -209,8 +236,9 @@ class ScoutService:
         return updated
 
     @staticmethod
-    def _config(run_id: str) -> dict[str, Any]:
-        return {"configurable": {"thread_id": run_id}}
+    def _config(run_id: str) -> RunnableConfig:
+        # max_concurrency caps parallel tasks in a step, i.e. the Send batches calling the LLM at once.
+        return {"configurable": {"thread_id": run_id}, "max_concurrency": get_settings().max_llm_concurrency}
 
     @staticmethod
     def _event(run_id: str, event_type: EventType, **data: Any) -> RunEvent:

@@ -98,6 +98,48 @@ class Posting(BaseModel):
     url: str                         # link to the ad (evidence)
 
 
+# --- Batch analysis (LLM reads words; Phase 4) -------------------------------------
+
+SeniorityLevel = Literal["intern", "junior", "mid", "senior", "unknown"]
+
+
+class PostingAnalysis(BaseModel):
+    """The LLM's reading of one posting. Code counts these; the LLM never counts."""
+
+    id: str = Field(description="The posting id exactly as given.")
+    relevant: bool = Field(description="True if the job is the requested role (same kind of work), not another job.")
+    overseas: bool = Field(
+        description="True if the job itself is located outside the requested country "
+        "(e.g. 'Welder for Dubai' advertised in India). Remote jobs for employers in the country are not overseas.",
+    )
+    seniority_level: SeniorityLevel = Field(
+        description="Level the ad targets: intern, junior (fresher/graduate/entry), mid, senior (incl. lead), "
+        "or unknown if the ad does not say.",
+    )
+    skills: list[str] = Field(
+        default_factory=list, max_length=8,
+        description="Up to 8 concrete skills, tools or certifications the ad asks for, short names "
+        "(e.g. 'SQL', 'Power BI', 'TIG welding'). No generic phrases like 'team player'.",
+    )
+    source: Literal["llm", "code"] = Field(default="llm", description="Leave as 'llm'.")
+
+
+class BatchAnalysis(BaseModel):
+    """One result per posting in the batch."""
+
+    postings: list[PostingAnalysis] = Field(description="Exactly one entry per posting id given.")
+
+
+class BatchResult(BaseModel):
+    """What one analyse_batch run produced (one Send branch)."""
+
+    index: int                       # 1-based batch number
+    count: int                       # number of batches in this run
+    size: int                        # postings in this batch
+    ms: int                          # duration of this batch
+    analysed_by_llm: int             # postings the LLM answered for; the rest were filled in code
+    postings: list[PostingAnalysis]
+
 # --- Market stats (computed in code, Phase 3) ------------------------------------
 # Every number here comes from Python over the postings. `MarketStats.evidence` maps each
 # number's path (e.g. "pay.median") to the posting ids behind it.
@@ -158,7 +200,7 @@ class PayStats(BaseModel):
 class ConfidenceLevels(BaseModel):
     demand: Confidence
     pay: Confidence
-    skills: Confidence               # Phase 4 replaces this with the skills evidence count
+    skills: Confidence               # from postings with at least one skill read
     outlook: Confidence
     reasons: dict[str, str]          # why each level, e.g. "74 postings (High needs 30+)"
 
@@ -172,6 +214,29 @@ class OutlookAssessment(BaseModel):
     basis: str                       # plain-language basis; the brief's reason must reflect it
 
 
+class SkillCount(BaseModel):
+    skill: str                       # canonical name after the alias merge
+    count: int                       # postings asking for it (once per posting)
+    share: float                     # count / relevant postings (0..1)
+    posting_ids: list[str]
+
+
+class SeniorityStats(BaseModel):
+    requested: str                   # the user's word, e.g. "fresher"
+    level: SeniorityLevel            # what it maps to, e.g. "junior"
+    counts: dict[str, int]           # postings per level (intern/junior/mid/senior/unknown)
+    matched: int                     # postings at the requested level
+    share_requested: float           # matched / relevant postings (0..1)
+
+
+class RecommendationStats(BaseModel):
+    job_title: str | None            # most common relevant title, seniority words and suffixes removed
+    job_title_count: int             # postings using that title
+    salary_band: str | None          # P25-P75, rounded, with currency and period; None if no pay
+    salary_low: float | None         # the rounded band edges, as shown in salary_band
+    salary_high: float | None
+    lead_skills: list[str]           # top 3-5 skills seen in at least 2 postings
+
 class MarketStats(BaseModel):
     as_of: datetime                  # "now" used for recency, so reruns give the same numbers
     postings_fetched: int            # raw fetched across attempts (traced via fetch_log, not evidence)
@@ -183,49 +248,69 @@ class MarketStats(BaseModel):
     pay: PayStats
     confidence: ConfidenceLevels
     outlook: OutlookAssessment
+    excluded_overseas: int = 0       # judged to be jobs outside the country: not in any stat
+    excluded_not_relevant: int = 0   # judged to be another job: not in any stat
+    skills: list[SkillCount] = []    # top 10
+    postings_with_skills: int = 0    # postings with at least one skill read (skills confidence)
+    seniority: SeniorityStats | None = None  # only when the user asked for a seniority
+    recommendation: RecommendationStats | None = None
     evidence: dict[str, list[str]]   # number path -> posting ids behind it
 
 
-# --- Brief (filled in Phase 4; defined now for the state and the API contract) ---
+# --- Brief (Phase 4) -------------------------------------------------------------
+# The LLM fills MarketBrief via with_structured_output, but it only owns the WORDS: the summary,
+# each insight's finding + evidence_keys, and the outlook reason. Code overwrites every other
+# field (confidence, postings_behind, recommendations, rating, role, location, run notes).
 
 
 class Insight(BaseModel):
-    finding: str = Field(description="One specific finding, using only numbers from the provided stats.")
-    confidence: Confidence = Field(description="Set in code from the evidence count.")
-    postings_behind: int = Field(ge=0, description="How many postings support this finding.")
+    finding: str = Field(description="One specific finding in one sentence, using only numbers from the facts, "
+                                     "written exactly as they appear there.")
+    evidence_keys: list[str] = Field(
+        default_factory=list,
+        description="The [keys] of the facts this finding uses, e.g. ['pay.median']. At least one.",
+    )
+    confidence: Confidence = Field(default="Low", description="Set in code; leave the default.")
+    postings_behind: int = Field(default=0, ge=0, description="Set in code; leave the default.")
 
 
 class Recommendations(BaseModel):
-    job_title: str = Field(description="Suggested title for the job ad.")
-    salary_band: str = Field(description="Suggested band, from the computed P25-P75 range.")
-    lead_skills: list[str] = Field(description="Top skills to lead the job description with.")
+    job_title: str = Field(description="Copy the job title given.")
+    salary_band: str = Field(description="Copy the salary band given.")
+    lead_skills: list[str] = Field(description="Copy the lead skills given.")
 
 
 class Outlook(BaseModel):
-    rating: OutlookRating
-    reason: str = Field(description="One line explaining the rating.")
+    rating: OutlookRating = Field(description="Copy the rating given.")
+    reason: str = Field(description="One line explaining the rating from its basis, with its numbers.")
 
 
 class RunNotes(BaseModel):
-    questions_asked: list[str]
-    answers_given: list[str]
-    postings_fetched: int
-    postings_relevant: int
-    fetch_attempts: int
-    assumptions: list[str]
-    errors: list[str]
-    timings_ms: dict[str, int]
+    questions_asked: list[str] = Field(default_factory=list)
+    answers_given: list[str] = Field(default_factory=list)
+    postings_fetched: int = 0
+    postings_relevant: int = 0
+    fetch_attempts: int = 0
+    assumptions: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    timings_ms: dict[str, int] = Field(default_factory=dict)
 
 
 class MarketBrief(BaseModel):
-    role: str
-    location: str
-    summary: str = Field(description="2-3 sentences on the market for this role and location.")
-    insights: list[Insight]
+    role: str = Field(default="", description="Filled in code; leave empty.")
+    location: str = Field(default="", description="Filled in code; leave empty.")
+    summary: str = Field(description="2-3 sentences on the market for this role and location, "
+                                     "using only numbers from the facts.")
+    insights: list[Insight] = Field(description="3-5 insights, each citing the fact keys it uses.")
     recommendations: Recommendations
     hiring_outlook: Outlook
-    run_notes: RunNotes
+    run_notes: RunNotes = Field(default_factory=RunNotes, description="Filled in code; leave empty.")
 
+
+class SentenceFix(BaseModel):
+    """A sentence rewritten so that every number in it comes from the facts."""
+
+    sentence: str = Field(description="The rewritten sentence, or an empty string if it cannot be supported.")
 
 # --- Graph state ----------------------------------------------------------------
 
@@ -246,11 +331,12 @@ class AgentState(TypedDict):
                                                             #   every insight's confidence is capped at Low (Phase 4)
     fetch_errors: Annotated[list[str], operator.add]        # Adzuna failures (rate limit, timeout...)
     errors: Annotated[list[str], operator.add]              # LLM/node failures, prefixed by node
-    batch_results: Annotated[list[dict[str, Any]], operator.add]  # per-batch LLM results from Send (Phase 4)
-    relevant_ids: list[str]                                 # posting ids judged relevant (Phase 4)
-    skills: list[dict[str, Any]]                            # merged skill counts (Phase 4)
-    stats: MarketStats | None                               # code-computed numbers + evidence (Phase 3)
+    batch_results: Annotated[list[BatchResult], operator.add]  # one per Send branch (analyse_batch)
+    posting_analysis: list[PostingAnalysis]                 # merged: one per kept posting, skills alias-merged
+    relevant_ids: list[str] | None                          # relevant AND not overseas; None = not analysed yet
+    stats: MarketStats | None                               # code-computed numbers + evidence (Phase 3-4)
     brief: MarketBrief | None                               # the final brief (Phase 4)
+    brief_markdown: str | None                              # the brief rendered as Markdown (render node)
     timings: Annotated[list[dict[str, Any]], operator.add]  # {"node", "ms"} per node run
     run_notes: Annotated[list[str], operator.add]           # human-readable notes about the run
 
@@ -273,10 +359,11 @@ def initial_state(raw_text: str, country: str | None = None, currency: str | Non
         "fetch_errors": [],
         "errors": [],
         "batch_results": [],
-        "relevant_ids": [],
-        "skills": [],
+        "posting_analysis": [],
+        "relevant_ids": None,
         "stats": None,
         "brief": None,
+        "brief_markdown": None,
         "timings": [],
         "run_notes": [],
     }
@@ -288,7 +375,8 @@ CHECKPOINT_TYPES: list[tuple[str, str]] = [
     for name in (
         "HiringRequest", "ClarityCheck", "SearchPlan", "BroadenTitles", "WiderLocation", "Posting",
         "RecencyStats", "EmployerCount", "SalaryBucket", "FxConversion", "PayStats", "ConfidenceLevels",
-        "OutlookAssessment", "MarketStats",
-        "Insight", "Recommendations", "Outlook", "RunNotes", "MarketBrief",
+        "OutlookAssessment", "MarketStats", "PostingAnalysis", "BatchAnalysis", "BatchResult", "SkillCount",
+        "SeniorityStats", "RecommendationStats",
+        "Insight", "Recommendations", "Outlook", "RunNotes", "MarketBrief", "SentenceFix",
     )
 ]

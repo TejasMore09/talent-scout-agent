@@ -10,7 +10,6 @@ from functools import lru_cache
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-
 ADZUNA_COUNTRIES = [
     "at", "au", "be", "br", "ca", "ch", "de", "es", "fr", "gb",
     "in", "it", "mx", "nl", "nz", "pl", "sg", "us", "za",
@@ -80,7 +79,7 @@ class Settings(BaseSettings):
     max_fetch_retries: int = 2      # broaden at most twice (assessment rule)
     max_pages_per_fetch: int = 6    # Adzuna pages per fetch attempt (50 postings each)
     max_tool_rounds: int = 3        # tool-calling rounds the fetch agent gets per attempt
-    batch_size: int = 50            # postings per LLM skill-analysis batch
+    batch_size: int = 25            # max postings per LLM analysis batch (balanced; batches run in parallel)
 
     log_level: str = "INFO"
 

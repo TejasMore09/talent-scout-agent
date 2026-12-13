@@ -4,18 +4,30 @@ Usage:
     uv run python cli.py "Data Analyst, Bangalore"
     uv run python cli.py "Engineer, Texas"          # pauses and asks clarifying questions
     uv run python cli.py "Nurse, Sydney" --country au --currency AUD
+
+A finished brief is saved to runs/<run_id>/brief.json and brief.md (runs/ is gitignored).
 """
 
 import argparse
 import asyncio
+import json
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from scout.config import get_settings
 from scout.graph import build_graph, default_checkpointer
 from scout.log_utils import setup_logging
-from scout.service import InMemoryRunStore, RunEvent, ScoutService, ServiceError
+from scout.service import (
+    BriefExport,
+    InMemoryRunStore,
+    RunEvent,
+    ScoutService,
+    ServiceError,
+)
+
+RUNS_DIR = Path("runs")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -99,7 +111,17 @@ async def run(request_text: str, country: str | None, currency: str | None) -> i
 
     detail = await service.get_run(record.run_id)
     print_result(detail.state, time.perf_counter() - start)
+    if detail.state.get("brief") is not None:
+        save_brief(record.run_id, await service.export_brief(record.run_id))
     return 0 if detail.run.status == "completed" else 1
+
+
+def save_brief(run_id: str, export: BriefExport) -> None:
+    folder = RUNS_DIR / run_id
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "brief.json").write_text(json.dumps(export.document, indent=2, ensure_ascii=False), encoding="utf-8")
+    (folder / "brief.md").write_text(export.markdown, encoding="utf-8")
+    print(f"\nBrief saved: {folder / 'brief.md'} and brief.json")
 
 
 def main(argv: list[str] | None = None) -> int:

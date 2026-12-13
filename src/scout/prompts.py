@@ -54,3 +54,35 @@ def describe_request(request_json: str, qa_lines: list[str]) -> str:
     """The user message shared by the clarity and plan prompts."""
     answers = "\n".join(qa_lines) if qa_lines else "(none)"
     return f"Hiring request:\n{request_json}\n\nClarifying questions and answers:\n{answers}"
+
+BATCH_ANALYSIS_SYSTEM = """You read job postings for a recruiter. For EACH posting id given, return:
+- relevant: true if the job is the requested role or one of the titles searched (same kind of work),
+  false if it is another job.
+- overseas: true if the job itself is located outside {country} (e.g. "Welder for Dubai" advertised
+  in India). Jobs in {country}, or remote for an employer in {country}, are not overseas.
+- seniority_level: intern, junior (fresher, graduate, entry level), mid, senior (incl. lead), or unknown.
+- skills: up to 8 concrete skills, tools or certifications the ad asks for, short names.
+Judge only from the text given. Do not count anything. Return one entry per id, ids exactly as given."""
+
+BRIEF_SYSTEM = """You write a short talent-market brief for a recruiter from FACTS computed in code.
+Rules:
+- Use only numbers that appear in the facts, written exactly as they appear there. No other numbers,
+  no rounding, no estimates, no years.
+- summary: 2-3 sentences on demand, pay and the hiring outlook.
+- insights: 3-5 specific findings, one sentence each; evidence_keys = the [keys] of the facts used.
+- recommendations and hiring_outlook.rating: copy the values given exactly.
+- hiring_outlook.reason: one line explaining the rating from its basis.
+- If a fact is marked low confidence, say the evidence is limited."""
+
+SENTENCE_FIX_SYSTEM = """A sentence in a market brief contains numbers that are not in the facts.
+Rewrite it so that every number is copied exactly from the facts, keeping the meaning.
+If the sentence cannot be supported by the facts, return an empty string."""
+
+
+def batch_postings_text(role: str, titles: list[str], rows: list[tuple[str, str, str, str, str]]) -> str:
+    """The user message for one analysis batch: the role, the titles searched, then one block per posting."""
+    lines = [f"Requested role: {role}", f"Titles searched (all count as this role): {', '.join(titles)}",
+             "Postings:"]
+    for pid, title, company, location, description in rows:
+        lines.append(f"[{pid}] {title} | {company} | {location}\n{description}")
+    return "\n".join(lines)

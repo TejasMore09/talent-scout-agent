@@ -60,9 +60,13 @@ def test_route_tools_runs_tools_only_when_the_model_asked() -> None:
 
 def test_route_enough_counts_kept_postings() -> None:
     from scout.graph import route_enough
-    from scout.state import Posting
+    from scout.state import HiringRequest, Posting
     from tests.fakes import fake_posting
 
     kept_12 = [Posting.model_validate(fake_posting(i)) for i in range(12)]
     assert route_enough({"postings": kept_12, "fetch_attempt": 1}) == "broaden"
-    assert route_enough({"postings": kept_12, "fetch_attempt": 3}) == "compute_stats"
+    state = {"postings": kept_12, "fetch_attempt": 3, "plan": None, "request": HiringRequest(role="Data Analyst"),
+             "fetch_log": []}
+    sends = route_enough(state)
+    assert isinstance(sends, list) and [s.node for s in sends] == ["analyse_batch"]   # 12 < BATCH_SIZE
+    assert route_enough({**state, "postings": []}) == "merge_analysis"             # nothing to analyse

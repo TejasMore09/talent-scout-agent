@@ -8,7 +8,13 @@ import pytest
 from scout import llm, tools
 from scout.graph import build_graph, default_checkpointer
 from scout.service import InMemoryRunStore, InvalidRunState, RunEvent, ScoutService
-from scout.state import BroadenTitles, ClarityCheck, HiringRequest, SearchPlan, WiderLocation
+from scout.state import (
+    BroadenTitles,
+    ClarityCheck,
+    HiringRequest,
+    SearchPlan,
+    WiderLocation,
+)
 from tests.fakes import ScriptedLLM, ToolCallFn, fake_search, scripted_tool_llm
 
 CLEAR = ClarityCheck(is_clear=True)
@@ -61,7 +67,7 @@ def test_clear_request_runs_straight_through(monkeypatch: pytest.MonkeyPatch) ->
         assert types[-1] == "done"
         assert [e.data["node"] for e in events if e.type == "progress"] == [
             "intake", "assess_clarity", "plan_search", "fetch_agent", "tools", "fetch_agent", "collect_postings",
-            "compute_stats",
+            "analyse_batch", "merge_analysis", "compute_stats", "write_brief", "render",
         ]
         assert len(state["postings"]) == 50          # 2 titles x 25 postings, all kept
         assert state["request"]["raw_text"] == "Software Engineer, Austin"
@@ -312,7 +318,9 @@ def test_llm_outage_falls_back_without_crashing(monkeypatch: pytest.MonkeyPatch)
         assert state["fetch_log"][0]["fetched_by_code"] == ["Data Analyst"]  # code covered the search
         assert len(state["postings"]) == 25
         nodes = [e.split(":")[0] for e in state["errors"]]
-        assert nodes == ["intake", "assess_clarity", "plan_search", "fetch_agent"]
+        assert nodes == ["intake", "assess_clarity", "plan_search", "fetch_agent", "analyse_batch 1/1", "write_brief"]
+        assert state["relevant_ids"] == [p["id"] for p in state["postings"]]   # fallback: all kept
+        assert state["brief"]["hiring_outlook"]["rating"] == state["stats"]["outlook"]["rating"]  # template brief
 
     asyncio.run(scenario())
 
@@ -334,7 +342,7 @@ def test_stats_are_computed_last_and_traceable(monkeypatch: pytest.MonkeyPatch) 
     async def scenario() -> None:
         events, state = await run_to_end(service, "Software Engineer, Austin")
         progress = [e.data["node"] for e in events if e.type == "progress"]
-        assert progress[-1] == "compute_stats"
+        assert progress[-4:] == ["merge_analysis", "compute_stats", "write_brief", "render"]
         stats = state["stats"]
         ids = {p["id"] for p in state["postings"]}
         assert stats["postings_relevant"] == 50

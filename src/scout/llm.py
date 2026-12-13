@@ -1,8 +1,8 @@
 """The single place the app talks to the LLM.
 
 Nodes call `structured_call` (fill a Pydantic schema) or `tool_call` (one tool-calling turn).
-That gives us one seam for tests (replace them with fakes) and one place to add
-retry/fallback-model logic (Phase 4). Neither raises: failures return None.
+That gives us one seam for tests (replace them with fakes) and one place for the
+retry/fallback-model logic. Neither raises: failures return None.
 """
 
 import logging
@@ -39,22 +39,38 @@ def get_llm(model: str | None = None) -> ChatGoogleGenerativeAI:
     )
 
 
-async def structured_call(schema: type[SchemaT], system: str, user: str) -> SchemaT | None:
-    """Ask the LLM to fill `schema`. Returns None (and logs why) instead of raising."""
-    try:
-        runnable = get_llm().with_structured_output(schema)
-        result = await runnable.ainvoke([SystemMessage(content=system), HumanMessage(content=user)])
-    except LLMUnavailable as exc:
-        logger.warning("llm_unavailable schema=%s reason=%s", schema.__name__, exc)
-        return None
-    except Exception as exc:  # provider/network/parse errors: the caller records a fallback
-        logger.warning("llm_failed schema=%s error=%s", schema.__name__, type(exc).__name__)
-        return None
+def attempt_models() -> list[str]:
+    """Models to try, in order: the main model, the main model again (one retry on a malformed or
+    failed answer), then the fallback model if one is configured (PLAN §7)."""
+    settings = get_settings()
+    models = [settings.llm_model, settings.llm_model]
+    if settings.llm_fallback_model and settings.llm_fallback_model != settings.llm_model:
+        models.append(settings.llm_fallback_model)
+    return models
+
+
+async def structured_once(model: str, schema: type[SchemaT], system: str, user: str) -> SchemaT:
+    """One attempt to fill `schema` with `model`. Raises on any failure (the caller decides what next)."""
+    runnable = get_llm(model).with_structured_output(schema)
+    result = await runnable.ainvoke([SystemMessage(content=system), HumanMessage(content=user)])
     if not isinstance(result, schema):
-        logger.warning("llm_bad_output schema=%s got=%s", schema.__name__, type(result).__name__)
-        return None
+        raise TypeError(f"malformed output: got {type(result).__name__}")
     return result
 
+
+async def structured_call(schema: type[SchemaT], system: str, user: str) -> SchemaT | None:
+    """Ask the LLM to fill `schema`: retry once, then the fallback model. Returns None (and logs why)
+    instead of raising."""
+    for attempt, model in enumerate(attempt_models(), start=1):
+        try:
+            return await structured_once(model, schema, system, user)
+        except LLMUnavailable as exc:  # no API key: retrying cannot help
+            logger.warning("llm_unavailable schema=%s reason=%s", schema.__name__, exc)
+            return None
+        except Exception as exc:  # noqa: BLE001 - provider/network/parse errors: try the next model, never crash
+            logger.warning("llm_failed schema=%s attempt=%d model=%s error=%s",
+                           schema.__name__, attempt, model, type(exc).__name__)
+    return None
 
 async def tool_call(system: str, messages: Sequence[BaseMessage], tools: Sequence[BaseTool]) -> AIMessage | None:
     """One tool-calling turn: the model (with `bind_tools`) answers the conversation, possibly with
@@ -65,7 +81,7 @@ async def tool_call(system: str, messages: Sequence[BaseMessage], tools: Sequenc
     except LLMUnavailable as exc:
         logger.warning("llm_unavailable tool_call reason=%s", exc)
         return None
-    except Exception as exc:  # provider/network errors: the caller falls back to code
+    except Exception as exc:  # noqa: BLE001 - provider/network errors: the caller falls back to code
         logger.warning("llm_failed tool_call error=%s", type(exc).__name__)
         return None
     if not isinstance(result, AIMessage):
