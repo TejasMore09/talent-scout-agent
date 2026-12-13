@@ -36,5 +36,5 @@ web/out/
 Thumbs.db
 
 # local run output (samples/ IS committed)
-runs/
+/runs/
 *.log
