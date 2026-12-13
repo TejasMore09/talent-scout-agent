@@ -21,15 +21,18 @@ LONGEST_DAYS = 90  # Adzuna max_days_old we widen to
 
 
 async def more_titles(request: HiringRequest, plan: SearchPlan, tried: list[str]) -> tuple[list[str], list[str]]:
-    """New titles not tried yet (LLM, cleaned in code), or the role's head noun as a fallback."""
+    """New titles not tried yet: the role's head noun (code) plus the LLM's suggestions (cleaned in code).
+
+    The head noun ("Underwater Welder" -> "Welder") is always tried first: the LLM tends to suggest
+    equally niche titles ("Subsea Welder"), which find nothing when the niche itself is empty.
+    """
     errors: list[str] = []
     user = f"Role: {request.role or request.raw_text}\nLocation: {plan.location}\nTitles already tried: {quoted(tried)}"
     suggestion = await llm.structured_call(BroadenTitles, BROADEN_TITLES_SYSTEM, user)
-    candidates = suggestion.titles if suggestion else []
     if suggestion is None:
         errors.append("broaden: LLM unavailable, tried the role's head noun as a title")
-        head = core_title(request.role or tried[0])
-        candidates = [head] if head else []
+    head = core_title(request.role or tried[0])
+    candidates = [*([head] if head else []), *(suggestion.titles if suggestion else [])]
     tried_keys = {t.lower() for t in tried}
     return [t for t in strip_seniority_words(candidates) if t.lower() not in tried_keys], errors
 
