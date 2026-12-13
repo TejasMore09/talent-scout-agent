@@ -1,8 +1,4 @@
-import type { Metadata } from "next";
-
 import { NewRunView } from "@/components/run/new-run-view";
-
-export const metadata: Metadata = { title: "New run" };
 
 export default function NewRunPage() {
   return (

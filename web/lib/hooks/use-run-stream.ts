@@ -7,17 +7,17 @@
 import { useCallback, useEffect, useReducer } from "react";
 
 import { getClient } from "@/lib/api/client";
-import type { MarketBrief, RunEvent, RunSummary, StreamErrorData } from "@/lib/api/types";
+import type { MarketBrief, NodeTiming, RunEvent, RunSummary, StreamErrorData } from "@/lib/api/types";
+import { nodeLabel } from "@/lib/graph-nodes";
 
 /**
- * idle            nothing to stream (e.g. a paused run loaded from history)
  * streaming       the graph is running and events are arriving
  * awaiting_input  paused on clarifying questions; resume, then reconnect
  * done            the run completed
  * failed          the server sent an error event
  * disconnected    the connection dropped before the run paused or finished
  */
-export type StreamPhase = "idle" | "streaming" | "awaiting_input" | "done" | "failed" | "disconnected";
+export type StreamPhase = "streaming" | "awaiting_input" | "done" | "failed" | "disconnected";
 
 /** One finished step, as shown in the timeline. */
 export interface TimelineStep {
@@ -71,14 +71,21 @@ function applyEvent(state: RunStreamState, event: RunEvent): RunStreamState {
 interface Options {
   /** Questions of a run that is already paused: show them instead of opening the stream. */
   pausedQuestions?: string[];
+  /** Steps the run already finished (from GET /runs/{id}), shown before new events. */
+  pastSteps?: NodeTiming[];
 }
 
-export function useRunStream(runId: string, { pausedQuestions }: Options = {}) {
+export function useRunStream(runId: string, { pausedQuestions, pastSteps = [] }: Options = {}) {
   const startPaused = pausedQuestions !== undefined && pausedQuestions.length > 0;
 
   const [state, dispatch] = useReducer(reducer, {
     phase: startPaused ? "awaiting_input" : "streaming",
-    steps: [],
+    steps: pastSteps.map((timing, index) => ({
+      id: index,
+      node: timing.node,
+      label: nodeLabel(timing.node),
+      ms: timing.ms,
+    })),
     questions: startPaused ? pausedQuestions : [],
     round: null,
     brief: null,

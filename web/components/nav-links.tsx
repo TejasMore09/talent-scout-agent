@@ -29,7 +29,8 @@ export function NavLinks() {
             )}
           >
             <Icon className="size-4" aria-hidden="true" />
-            {label}
+            {/* Icon-only on phones; the label stays available to screen readers. */}
+            <span className="sr-only sm:not-sr-only">{label}</span>
           </Link>
         );
       })}

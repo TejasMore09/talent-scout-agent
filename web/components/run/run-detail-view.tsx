@@ -123,6 +123,7 @@ export function RunDetailView({ runId }: { runId: string }) {
             <RunLivePanel
               runId={run.run_id}
               pausedQuestions={run.status === "awaiting_input" ? run.questions : undefined}
+              pastSteps={detail.timings}
               onDone={reload}
             />
           </CardContent>

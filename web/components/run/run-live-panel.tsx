@@ -8,6 +8,7 @@ import { QuestionCard } from "@/components/run/question-card";
 import { ErrorState } from "@/components/states";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import type { NodeTiming } from "@/lib/api/types";
 import { useRunStream } from "@/lib/hooks/use-run-stream";
 import { useResumeRun } from "@/lib/queries";
 
@@ -15,6 +16,8 @@ interface RunLivePanelProps {
   runId: string;
   /** Questions of a run that is already paused (opened from history). */
   pausedQuestions?: string[];
+  /** Steps the run finished before this page opened. */
+  pastSteps?: NodeTiming[];
   /** Called once when the run completes. */
   onDone: () => void;
   /** Extra actions shown when the run fails (e.g. "Start a new run"). */
@@ -25,8 +28,8 @@ interface RunLivePanelProps {
  * Owns one run's live view: the progress timeline, the clarifying question card and
  * any stream error. Answering resumes the same run and reopens its stream.
  */
-export function RunLivePanel({ runId, pausedQuestions, onDone, failureActions }: RunLivePanelProps) {
-  const stream = useRunStream(runId, { pausedQuestions });
+export function RunLivePanel({ runId, pausedQuestions, pastSteps, onDone, failureActions }: RunLivePanelProps) {
+  const stream = useRunStream(runId, { pausedQuestions, pastSteps });
   const resume = useResumeRun(runId);
   const { phase } = stream;
 

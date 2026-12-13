@@ -43,7 +43,7 @@ export function QuestionCard({ questions, round, submitting, onSubmit }: Questio
             Answer what you can. A blank answer lets the agent {round === 2 ? "state an assumption" : "ask once more or assume"}.
           </CardDescription>
         </CardHeader>
-        <CardContent className="space-y-4">
+        <CardContent className="space-y-4 pt-4">
           {questions.map((question, index) => (
             <div key={question} className="space-y-1.5">
               <Label htmlFor={`answer-${index}`} className="leading-snug">

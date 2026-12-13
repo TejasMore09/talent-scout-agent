@@ -48,16 +48,19 @@ export function RunHeader({ detail }: { detail: RunDetail }) {
             <span>· {formatDateTime(run.created_at)}</span>
           </div>
         </div>
-        <div className="flex shrink-0 gap-2" role="group" aria-label="Download brief">
-          <Button variant="outline" size="sm" onClick={downloadMarkdown}>
-            <FileDown aria-hidden="true" />
-            Markdown
-          </Button>
-          <Button variant="outline" size="sm" onClick={downloadJson}>
-            <FileJson aria-hidden="true" />
-            JSON
-          </Button>
-        </div>
+        {/* Downloads once the run has finished: the brief, or the failed run's detail for debugging. */}
+        {(run.status === "completed" || run.status === "failed") && (
+          <div className="flex shrink-0 gap-2" role="group" aria-label="Download brief">
+            <Button variant="outline" size="sm" onClick={downloadMarkdown}>
+              <FileDown aria-hidden="true" />
+              Markdown
+            </Button>
+            <Button variant="outline" size="sm" onClick={downloadJson}>
+              <FileJson aria-hidden="true" />
+              JSON
+            </Button>
+          </div>
+        )}
       </div>
     </header>
   );

@@ -53,7 +53,7 @@ export function NewRunForm({ onStarted }: { onStarted: (run: RunRecord) => void 
           </CardDescription>
         </CardHeader>
 
-        <CardContent className="space-y-5">
+        <CardContent className="space-y-5 pt-4">
           <div className="space-y-2">
             <Label htmlFor="request">Hiring request</Label>
             <Textarea
