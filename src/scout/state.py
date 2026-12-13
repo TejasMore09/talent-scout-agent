@@ -154,6 +154,8 @@ class AgentState(TypedDict):
     postings: list[Posting]                                 # KEPT postings: deduped + passed the title filter
     fetch_attempt: int                                      # 1 = first fetch; up to 1 + 2 broadens
     fetch_log: Annotated[list[dict[str, Any]], operator.add]  # one entry per fetch attempt (counts, query, errors)
+    country_fallback: bool                                  # True = country-wide postings stand in for the local market;
+                                                            #   every insight's confidence is capped at Low (Phase 4)
     fetch_errors: Annotated[list[str], operator.add]        # Adzuna failures (rate limit, timeout...)
     errors: Annotated[list[str], operator.add]              # LLM/node failures, prefixed by node
     batch_results: Annotated[list[dict[str, Any]], operator.add]  # per-batch LLM results from Send (Phase 4)
@@ -179,6 +181,7 @@ def initial_state(raw_text: str, country: str | None = None, currency: str | Non
         "postings": [],
         "fetch_attempt": 0,
         "fetch_log": [],
+        "country_fallback": False,
         "fetch_errors": [],
         "errors": [],
         "batch_results": [],

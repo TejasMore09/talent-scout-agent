@@ -93,6 +93,7 @@ New nodes appear as the graph grows. The client must render any unknown `node` u
             "country_code": "in", "max_days_old": 30, "target_postings": 100, "seniority": null, "work_mode": null },
   "postings": 74,
   "fetch_attempts": 1,
+  "country_fallback": false,
   "clarify_rounds": 0,
   "assumptions": [],
   "errors": []
@@ -146,6 +147,7 @@ Response `200`:
 ```json
 {
   "attempt": 1,
+  "scope": "local",
   "titles": ["Data Analyst", "Business Intelligence Analyst", "BI Analyst", "Data Analytics Specialist"],
   "location": "Bangalore", "country": "in", "max_days_old": 30,
   "model_calls": [ { "what": "Data Analyst", "pages": 1 }, { "what": "BI Analyst", "pages": 1 } ],
@@ -156,6 +158,8 @@ Response `200`:
 }
 ```
 `fetched_by_code` lists planned titles the model did not search, which code searched instead. `kept` is the running total of kept postings after this attempt.
+
+Country fallback: if retry 2 (wider location + 90 days) still keeps fewer than `MIN_POSTINGS`, the same retry also searches every title country-wide. That adds a second entry with the same `attempt`, `"scope": "country"` and `"location": ""`. The summary then has `country_fallback: true`, run notes and assumptions say "No postings in <city> or <region>; brief uses <country>-wide postings as a proxy for this market", and every insight's confidence is `Low`.
 
 ### `GET /runs?limit=50`: past runs
 Response `200`: `{ "runs": RunRecord[] }`, newest first.
@@ -190,7 +194,7 @@ interface Posting {
 
 // Provisional until Phases 3–4 (field names will be kept; more fields may be added).
 interface FetchAttempt {
-  attempt: number; titles: string[]; location: string | null; country: string | null; max_days_old: number | null;
+  attempt: number; scope: "local" | "country"; titles: string[]; location: string | null; country: string | null; max_days_old: number | null;
   model_calls: { what: string; pages: number }[]; fetched_by_code: string[];
   fetched: number; new_unique: number; dropped_by_title: number; kept: number;
   available: Record<string, number>; errors: string[];

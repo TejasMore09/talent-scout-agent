@@ -168,3 +168,27 @@ def needs_broaden(kept: int, attempt: int, min_postings: int, max_retries: int) 
 def broaden_step(attempt: int) -> BroadenStep:
     """Fixed order: after attempt 1 try more titles; after attempt 2 widen location and dates."""
     return "titles" if attempt <= 1 else "location_and_days"
+
+
+def needs_country_fallback(kept: int, attempt: int, min_postings: int, location: str) -> bool:
+    """Still short after retry 2 widened the location: search the whole country in the same retry.
+
+    Only for the attempt that followed the location step, and only if we are not country-wide already.
+    """
+    after_location_step = attempt >= 2 and broaden_step(attempt - 1) == "location_and_days"
+    return after_location_step and bool(location) and kept < min_postings
+
+
+def country_proxy_note(local_kept: int, city: str, region: str, country_name: str) -> str:
+    """The label used in run notes and assumptions when country-wide postings stand in for the market."""
+    places = city if not region or region.lower() == city.lower() else f"{city} or {region}"
+    found = "No postings" if local_kept == 0 else f"Only {local_kept} postings"
+    return f"{found} in {places}; brief uses {country_name}-wide postings as a proxy for this market"
+
+
+Confidence = Literal["High", "Medium", "Low"]
+
+
+def cap_confidence(level: Confidence, country_fallback: bool) -> Confidence:
+    """Country-wide postings are a proxy, not this market: every insight is at most Low."""
+    return "Low" if country_fallback else level

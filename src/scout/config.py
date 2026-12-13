@@ -16,6 +16,14 @@ ADZUNA_COUNTRIES = [
     "in", "it", "mx", "nl", "nz", "pl", "sg", "us", "za",
 ]
 
+# Display names for run notes ("India-wide postings"); one per Adzuna country.
+COUNTRY_NAMES: dict[str, str] = {
+    "at": "Austria", "au": "Australia", "be": "Belgium", "br": "Brazil", "ca": "Canada",
+    "ch": "Switzerland", "de": "Germany", "es": "Spain", "fr": "France", "gb": "UK",
+    "in": "India", "it": "Italy", "mx": "Mexico", "nl": "Netherlands", "nz": "New Zealand",
+    "pl": "Poland", "sg": "Singapore", "us": "US", "za": "South Africa",
+}
+
 
 class Settings(BaseSettings):
     # env_ignore_empty: a key written as `KEY=` in .env falls back to its default (e.g. None).

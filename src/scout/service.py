@@ -240,6 +240,7 @@ def run_summary(values: dict[str, Any]) -> dict[str, Any]:
             "plan": plan,
             "postings": len(values.get("postings", [])),   # kept postings (deduped, title-filtered)
             "fetch_attempts": values.get("fetch_attempt", 0),
+            "country_fallback": values.get("country_fallback", False),  # country-wide postings used as a proxy
             "clarify_rounds": values.get("clarify_rounds", 0),
             "assumptions": values.get("assumptions", []),
             "errors": [*values.get("fetch_errors", []), *values.get("errors", [])],

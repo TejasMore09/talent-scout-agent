@@ -206,7 +206,7 @@ def test_niche_request_broadens_twice_in_order(monkeypatch: pytest.MonkeyPatch) 
     calls: list[dict[str, Any]] = []
     service = make_service(
         monkeypatch, [CLEAR], "Underwater Welder", "Shimla", plan=plan,
-        search=fake_search(per_page=3, total_available=3, calls=calls),
+        search=fake_search(per_page=2, total_available=2, calls=calls),
         broaden_titles=BroadenTitles(titles=["Welder", "Senior Diver Welder"]),
         wider=WiderLocation(location="Himachal Pradesh"),
     )
@@ -216,20 +216,54 @@ def test_niche_request_broadens_twice_in_order(monkeypatch: pytest.MonkeyPatch) 
 
         assert events[-1].type == "done"
         log = state["fetch_log"]
-        assert [e["attempt"] for e in log] == [1, 2, 3]
+        assert [(e["attempt"], e["scope"]) for e in log] == [(1, "local"), (2, "local"), (3, "local"), (3, "country")]
         assert log[0]["titles"] == ["Underwater Welder"]
         assert log[1]["titles"] == ["Welder", "Diver Welder"]               # new titles only, seniority stripped
         assert (log[2]["location"], log[2]["max_days_old"]) == ("Himachal Pradesh", 90)
         assert log[2]["titles"] == ["Underwater Welder", "Welder", "Diver Welder"]
-        assert {c["where"] for c in calls} == {"Shimla", "Himachal Pradesh"}
+        assert log[3]["location"] == ""                                     # country-wide, same retry
+        assert {c["where"] for c in calls} == {"Shimla", "Himachal Pradesh", ""}
+        assert state["fetch_attempt"] == 3                                  # still only 2 retries
 
         broadened = [n for n in state["run_notes"] if n.startswith("Broadened")]
         assert "added titles 'Welder', 'Diver Welder'" in broadened[0]
         assert "location 'Shimla' → 'Himachal Pradesh'" in broadened[1]
         assert "date range 30 → 90 days" in broadened[2]
-        assert any("no broadening left" in n for n in state["run_notes"])
+        proxy = "Only 12 postings in Shimla or Himachal Pradesh; brief uses India-wide postings as a proxy for this market"
+        assert proxy in state["run_notes"]
+        assert any("no broadening left" in n for n in state["run_notes"])   # 18 kept even country-wide
         assert any("fewer than 20" in a for a in state["assumptions"])
+        assert state["country_fallback"] is True
         assert state["plan"]["location"] == "Himachal Pradesh"
+
+    asyncio.run(scenario())
+
+
+def test_country_fallback_fills_a_thin_local_market(monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = SearchPlan(title_variants=["Underwater Welder"], location="Shimla", country_code="in")
+    local, national = fake_search(per_page=1), fake_search(per_page=25)
+
+    async def search(what: str, where: str, country: str, max_days_old: int = 30, pages: int = 1,
+                     **_: Any) -> dict[str, Any]:
+        return await (national if where == "" else local)(what, where, country, max_days_old, pages)
+
+    service = make_service(
+        monkeypatch, [CLEAR], "Underwater Welder", "Shimla", plan=plan, search=search,
+        broaden_titles=BroadenTitles(titles=["Diver Welder"]), wider=WiderLocation(location="Himachal Pradesh"),
+    )
+
+    async def scenario() -> None:
+        events, state = await run_to_end(service, "Underwater Welder, Shimla")
+
+        assert events[-1].type == "done"
+        assert events[-1].data["summary"]["country_fallback"] is True
+        assert state["fetch_attempt"] == 3                                  # retry 2 included the country search
+        assert len(state["postings"]) == 6 + 3 * 25                         # 6 local + 75 country-wide
+        proxy = "Only 6 postings in Shimla or Himachal Pradesh; brief uses India-wide postings as a proxy for this market"
+        assert proxy in state["run_notes"]
+        assert f"{proxy}. Every insight's confidence is capped at Low." in state["assumptions"]
+        assert not any("fewer than 20" in a for a in state["assumptions"])
+        assert any("searching all of India" in n for n in state["run_notes"])
 
     asyncio.run(scenario())
 

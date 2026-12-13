@@ -4,15 +4,19 @@ import pytest
 
 from scout.analysis import (
     broaden_step,
+    cap_confidence,
     core_title,
+    country_proxy_note,
     dedupe_postings,
     needs_broaden,
+    needs_country_fallback,
     pay_disclosure_counts,
     pay_note,
     required_words,
     strip_seniority_words,
     title_matches,
 )
+from scout.config import ADZUNA_COUNTRIES, COUNTRY_NAMES
 from scout.state import Posting
 from tests.fakes import fake_posting
 
@@ -126,3 +130,33 @@ def test_needs_broaden(kept: int, attempt: int, expected: bool) -> None:
 
 def test_broaden_order() -> None:
     assert [broaden_step(a) for a in (1, 2)] == ["titles", "location_and_days"]
+
+
+@pytest.mark.parametrize(
+    ("kept", "attempt", "location", "expected"),
+    [
+        (6, 3, "Himachal Pradesh", True),   # after the location step, still short
+        (25, 3, "Himachal Pradesh", False),  # enough locally
+        (6, 3, "", False),                   # already country-wide
+        (6, 2, "Shimla", False),             # after the titles step: not yet
+        (6, 1, "Shimla", False),
+    ],
+)
+def test_needs_country_fallback(kept: int, attempt: int, location: str, expected: bool) -> None:
+    assert needs_country_fallback(kept, attempt, 20, location) is expected
+
+
+def test_country_proxy_note_works_for_any_country() -> None:
+    assert country_proxy_note(0, "Shimla", "Himachal Pradesh", "India") == (
+        "No postings in Shimla or Himachal Pradesh; brief uses India-wide postings as a proxy for this market"
+    )
+    assert country_proxy_note(4, "Tromsø Bay", "", "UK").startswith("Only 4 postings in Tromsø Bay; brief uses UK-wide")
+
+
+def test_every_adzuna_country_has_a_display_name() -> None:
+    assert set(COUNTRY_NAMES) == set(ADZUNA_COUNTRIES)
+
+
+def test_confidence_capped_at_low_with_country_fallback() -> None:
+    assert [cap_confidence(c, True) for c in ("High", "Medium", "Low")] == ["Low", "Low", "Low"]
+    assert cap_confidence("High", False) == "High"
