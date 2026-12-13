@@ -1,0 +1,190 @@
+/**
+ * Mock-mode persistence: runs live in localStorage so history, page refreshes and
+ * direct links work without a backend. Seeded with a few runs on first use.
+ */
+import type { NodeTiming, QaPair, RunRecord } from "@/lib/api/types";
+
+/** Which scripted path a mock run follows. */
+export type MockScenario = "clear" | "clarify" | "failure";
+
+/** What a clarifying question asks about, so its answer can be applied. */
+export type QuestionKind = "role" | "seniority" | "location";
+
+export interface PendingQuestion {
+  kind: QuestionKind;
+  text: string;
+}
+
+/** Everything the mock backend remembers about one run. */
+export interface StoredRun {
+  record: RunRecord;
+  scenario: MockScenario;
+  /** Role and location as resolved so far (from the request text, then from answers). */
+  resolved: { role: string; location: string | null };
+  /** Clarifying rounds asked so far (0, 1 or 2). */
+  round: number;
+  /** Questions waiting for an answer (also mirrored into record.questions). */
+  pendingQuestions: PendingQuestion[];
+  qaLog: QaPair[];
+  assumptions: string[];
+  /** Steps completed at the last checkpoint (interrupt, done or error). */
+  timings: NodeTiming[];
+}
+
+const STORAGE_KEY = "scout-mock-runs-v1";
+
+/** Used during server rendering and when localStorage is unavailable. */
+let memoryStore: Record<string, StoredRun> | null = null;
+
+function canUseLocalStorage(): boolean {
+  try {
+    return typeof window !== "undefined" && window.localStorage !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+function readAll(): Record<string, StoredRun> {
+  if (!canUseLocalStorage()) return (memoryStore ??= seedRuns());
+  const raw = window.localStorage.getItem(STORAGE_KEY);
+  if (raw) {
+    try {
+      return JSON.parse(raw) as Record<string, StoredRun>;
+    } catch {
+      // Corrupt data: fall through and reseed.
+    }
+  }
+  const seeded = seedRuns();
+  writeAll(seeded);
+  return seeded;
+}
+
+function writeAll(runs: Record<string, StoredRun>): void {
+  if (canUseLocalStorage()) window.localStorage.setItem(STORAGE_KEY, JSON.stringify(runs));
+  else memoryStore = runs;
+}
+
+export function loadRun(runId: string): StoredRun | null {
+  return readAll()[runId] ?? null;
+}
+
+export function loadAllRuns(): StoredRun[] {
+  return Object.values(readAll());
+}
+
+export function saveRun(run: StoredRun): void {
+  const runs = readAll();
+  runs[run.record.run_id] = run;
+  writeAll(runs);
+}
+
+// ---------- Seed data ----------
+
+const FULL_TIMINGS: NodeTiming[] = [
+  { node: "intake", ms: 2840 },
+  { node: "assess_clarity", ms: 2310 },
+  { node: "plan_search", ms: 1816 },
+  { node: "fetch_agent", ms: 1490 },
+  { node: "tools", ms: 2168 },
+  { node: "collect_postings", ms: 34 },
+  { node: "analyse_batch", ms: 2410 },
+  { node: "merge_analysis", ms: 8 },
+  { node: "compute_stats", ms: 21 },
+  { node: "write_brief", ms: 3920 },
+  { node: "render", ms: 6 },
+];
+
+function record(fields: Partial<RunRecord> & Pick<RunRecord, "run_id" | "request_text">): RunRecord {
+  return {
+    country: null,
+    currency: null,
+    status: "completed",
+    questions: [],
+    error: null,
+    created_at: "2026-12-13T10:12:31.000Z",
+    updated_at: "2026-12-13T10:12:52.000Z",
+    ...fields,
+  };
+}
+
+function seedRuns(): Record<string, StoredRun> {
+  const runs: StoredRun[] = [
+    {
+      record: record({
+        run_id: "6f1c2a9e-3b7d-4e8a-9c41-0d5b7e2f8a13",
+        request_text: "Data Analyst, Bangalore",
+        country: "in",
+        currency: "INR",
+      }),
+      scenario: "clear",
+      resolved: { role: "Data Analyst", location: "Bangalore" },
+      round: 0,
+      pendingQuestions: [],
+      qaLog: [],
+      assumptions: [],
+      timings: FULL_TIMINGS,
+    },
+    {
+      record: record({
+        run_id: "b2e47d10-8c5f-4a3e-b6d9-71f0c3a2e985",
+        request_text: "Engineer, Texas",
+        created_at: "2026-12-13T15:40:02.000Z",
+        updated_at: "2026-12-13T15:41:30.000Z",
+      }),
+      scenario: "clarify",
+      resolved: { role: "Software Engineer", location: "Austin" },
+      round: 1,
+      pendingQuestions: [],
+      qaLog: [
+        {
+          question: "What kind of engineer are you hiring for (e.g. software, data, mechanical)?",
+          answer: "Software engineer",
+        },
+        { question: "All of Texas, or a specific city (e.g. Austin, Dallas, Houston)?", answer: "Austin" },
+      ],
+      assumptions: [],
+      timings: [{ node: "clarify", ms: 12 }, ...FULL_TIMINGS],
+    },
+    {
+      record: record({
+        run_id: "d8a3f5c2-1e9b-4f7a-8d26-5c0e4b9a7f31",
+        request_text: "Engineer, Texas",
+        status: "awaiting_input",
+        questions: [
+          "What kind of engineer are you hiring for (e.g. software, data, mechanical)?",
+          "All of Texas, or a specific city (e.g. Austin, Dallas, Houston)?",
+        ],
+        created_at: "2026-12-14T08:05:44.000Z",
+        updated_at: "2026-12-14T08:05:50.000Z",
+      }),
+      scenario: "clarify",
+      resolved: { role: "Engineer", location: "Texas" },
+      round: 1,
+      pendingQuestions: [
+        { kind: "role", text: "What kind of engineer are you hiring for (e.g. software, data, mechanical)?" },
+        { kind: "location", text: "All of Texas, or a specific city (e.g. Austin, Dallas, Houston)?" },
+      ],
+      qaLog: [],
+      assumptions: [],
+      timings: FULL_TIMINGS.slice(0, 2),
+    },
+    {
+      record: record({
+        run_id: "4c9e7b21-6a0d-4b3f-a8e5-2f1d9c6b0e74",
+        request_text: "Marine Biologist, Reykjavik",
+        status: "failed",
+        error: "fetch: Adzuna HTTP 503 on page 1 after 3 attempts",
+        created_at: "2026-12-12T17:22:10.000Z",
+        updated_at: "2026-12-12T17:22:31.000Z",
+      }),
+      scenario: "failure",
+      resolved: { role: "Marine Biologist", location: "Reykjavik" },
+      round: 0,
+      pendingQuestions: [],
+      qaLog: [],
+      assumptions: [],
+      timings: FULL_TIMINGS.slice(0, 4),
+    },
+  ];
+  return Object.fromEntries(runs.map((run) => [run.record.run_id, run]));
+}
