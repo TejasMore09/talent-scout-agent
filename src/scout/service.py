@@ -35,6 +35,7 @@ PROGRESS_LABELS: dict[str, str] = {
     "tools": "Postings fetched",
     "collect_postings": "Postings merged",
     "broaden": "Search broadened",
+    "compute_stats": "Market numbers computed",
 }
 
 

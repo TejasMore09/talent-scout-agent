@@ -1,14 +1,30 @@
 """Pure functions over postings: no LLM, no I/O. Code computes every number.
 
 Phase 2: title normalisation, the title pre-filter, dedupe, pay-disclosure counts and
-the broaden decision. Phase 3 adds recency, employers and salary statistics here.
+the broaden decision. Phase 3: recency, employers, salary statistics, confidence, the
+outlook rule, and `build_stats`, which records the posting ids behind every number.
 """
 
 import re
+import statistics
 from collections.abc import Iterable
-from typing import Literal
+from datetime import datetime, timedelta
+from typing import Literal, TypeVar
 
-from scout.state import Posting
+from scout.config import ANNUAL_PAY_FLOOR, COUNTRY_CURRENCY, FX_PER_EUR, FX_RATES_DATE, FX_RATES_SOURCE
+from scout.state import (
+    Confidence,
+    ConfidenceLevels,
+    EmployerCount,
+    FxConversion,
+    MarketStats,
+    OutlookAssessment,
+    OutlookRating,
+    PayStats,
+    Posting,
+    RecencyStats,
+    SalaryBucket,
+)
 
 # Words that describe the level, not the job. Never searched; kept for analysis instead.
 SENIORITY_WORDS = frozenset({
@@ -186,9 +202,345 @@ def country_proxy_note(local_kept: int, city: str, region: str, country_name: st
     return f"{found} in {places}; brief uses {country_name}-wide postings as a proxy for this market"
 
 
-Confidence = Literal["High", "Medium", "Low"]
-
-
 def cap_confidence(level: Confidence, country_fallback: bool) -> Confidence:
     """Country-wide postings are a proxy, not this market: every insight is at most Low."""
     return "Low" if country_fallback else level
+
+
+# =============================================================================
+# Phase 3: market statistics
+# =============================================================================
+
+
+T = TypeVar("T")
+
+
+class Evidence:
+    """Records the posting ids behind each number as the number is computed.
+
+    `count(path, ids)` returns len(ids); `value(path, x, ids)` returns x. Both store ids under path,
+    so a number cannot be produced without its evidence.
+    """
+
+    def __init__(self) -> None:
+        self.paths: dict[str, list[str]] = {}
+
+    def count(self, path: str, ids: list[str]) -> int:
+        self.paths[path] = list(ids)
+        return len(ids)
+
+    def value(self, path: str, value: T, ids: list[str]) -> T:
+        if value is not None:
+            self.paths[path] = list(ids)
+        return value
+
+
+# --- Demand ----------------------------------------------------------------------
+
+
+def recency_stats(postings: list[Posting], as_of: datetime, ev: Evidence) -> RecencyStats:
+    """Cumulative buckets (<=7d within <=14d within <=30d), plus older and unknown dates.
+
+    Future-dated ads (clock skew) count as fresh.
+    """
+    def ids_within(days: int) -> list[str]:
+        return [p.id for p in postings if p.created is not None and as_of - p.created <= timedelta(days=days)]
+
+    dated = [p.id for p in postings if p.created is not None]
+    le_7d = ids_within(7)
+    older = [p.id for p in postings if p.created is not None and as_of - p.created > timedelta(days=30)]
+    share = len(le_7d) / len(dated) if dated else 0.0
+    return RecencyStats(
+        le_7d=ev.count("recency.le_7d", le_7d),
+        le_14d=ev.count("recency.le_14d", ids_within(14)),
+        le_30d=ev.count("recency.le_30d", ids_within(30)),
+        older=ev.count("recency.older", older),
+        unknown_date=ev.count("recency.unknown_date", [p.id for p in postings if p.created is None]),
+        share_7d=ev.value("recency.share_7d", round(share, 4), dated) if dated else 0.0,
+    )
+
+
+def employer_key(name: str) -> str:
+    """Employers compared case- and space-insensitively ("ACME  Ltd" == "acme ltd")."""
+    return " ".join(name.lower().split())
+
+
+def employer_stats(postings: list[Posting], ev: Evidence, top_n: int = 5) -> tuple[list[EmployerCount], int, int]:
+    """(top employers with counts, distinct employers, postings with no employer name)."""
+    groups: dict[str, tuple[str, list[str]]] = {}
+    unknown: list[str] = []
+    for posting in postings:
+        if not posting.company or not posting.company.strip():
+            unknown.append(posting.id)
+            continue
+        key = employer_key(posting.company)
+        name, ids = groups.setdefault(key, (posting.company.strip(), []))
+        ids.append(posting.id)
+    ranked = sorted(groups.values(), key=lambda item: (-len(item[1]), item[0].lower()))
+    top = [
+        EmployerCount(name=name, count=ev.count(f"top_employers.{i}.count", ids), posting_ids=ids)
+        for i, (name, ids) in enumerate(ranked[:top_n])
+    ]
+    named = [pid for _, ids in groups.values() for pid in ids]
+    distinct = ev.value("distinct_employers", len(groups), named) if groups else 0
+    return top, distinct, ev.count("unknown_employer", unknown)
+
+
+# --- Pay -------------------------------------------------------------------------
+
+Period = Literal["hourly", "daily", "monthly", "annual"]
+PERIOD_MULTIPLIER: dict[Period, int] = {"hourly": 2080, "daily": 260, "monthly": 12, "annual": 1}
+
+_NOT_PAY = re.compile(r"\bannual\s+(leave|bonus|review|holidays?|appraisal)\b")
+_PERIOD_TEXT: list[tuple[Period, re.Pattern[str]]] = [
+    ("hourly", re.compile(r"\b(per|an|a)\s+hour\b|/\s*(hr|hour)\b|\bhourly\b|\bp/h\b")),
+    ("daily", re.compile(r"\b(per|a)\s+day\b|/\s*day\b|\bdaily\s+rate\b|\bday\s+rate\b|\bp/d\b")),
+    ("monthly", re.compile(r"\b(per|a)\s+month\b|/\s*(month|mo|mth)\b|\bmonthly\b|\bper\s+mensem\b")),
+    ("annual", re.compile(r"\b(per|a)\s+(year|annum)\b|/\s*(yr|year|annum)\b|\bannual(ly)?\b|\bp\.a\.|\blpa\b|\blakhs?\b")),
+]
+
+
+MAX_RANGE_RATIO = 8  # a range wider than max/min = 8 likely mixes periods (e.g. "20,000-2,00,000")
+
+
+def midpoint(posting: Posting) -> float | None:
+    """(min + max) / 2, or whichever single value exists."""
+    values = [v for v in (posting.salary_min, posting.salary_max) if v is not None and v > 0]
+    return sum(values) / len(values) if values else None
+
+
+def is_ambiguous_range(posting: Posting) -> bool:
+    """True if min and max are too far apart to be one period: its midpoint would be meaningless."""
+    low, high = posting.salary_min, posting.salary_max
+    return low is not None and high is not None and low > 0 and high / low > MAX_RANGE_RATIO
+
+
+def period_from_text(text: str) -> Period | None:
+    """The pay period the ad states, if exactly one period is mentioned."""
+    cleaned = _NOT_PAY.sub(" ", text.lower())
+    found = {period for period, pattern in _PERIOD_TEXT if pattern.search(cleaned)}
+    return found.pop() if len(found) == 1 else None
+
+
+def period_from_magnitude(amount: float, floor: float) -> Period:
+    """Guess the period from size, relative to the country's annual pay floor."""
+    if amount < floor / 100:
+        return "hourly"
+    if amount < floor / 12:
+        return "daily"
+    if amount < floor:
+        return "monthly"
+    return "annual"
+
+
+def is_plausible_annual(amount: float, floor: float) -> bool:
+    return floor / 2 <= amount <= floor * 100
+
+
+def annualise(posting: Posting, floor: float) -> tuple[float, Period] | None:
+    """Annual pay for a disclosed salary, or None if the range is ambiguous or implausible either way.
+
+    The ad's own words win when they give a plausible result; otherwise the size decides.
+    """
+    amount = midpoint(posting)
+    if amount is None or is_ambiguous_range(posting):
+        return None
+    stated = period_from_text(f"{posting.title} {posting.description}")
+    for period in (stated, period_from_magnitude(amount, floor)):
+        if period is not None and is_plausible_annual(amount * PERIOD_MULTIPLIER[period], floor):
+            return amount * PERIOD_MULTIPLIER[period], period
+    return None
+
+
+def quartiles(values: list[float]) -> tuple[float, float, float]:
+    """(P25, median, P75), inclusive method. One value gives the same number three times."""
+    if len(values) == 1:
+        return values[0], values[0], values[0]
+    q1, q2, q3 = statistics.quantiles(values, n=4, method="inclusive")
+    return q1, q2, q3
+
+
+def salary_buckets(pairs: list[tuple[str, float]], ev: Evidence, buckets: int = 6) -> list[SalaryBucket]:
+    """Equal-width histogram over the annual values; the last bucket includes its upper edge."""
+    if not pairs:
+        return []
+    low, high = min(v for _, v in pairs), max(v for _, v in pairs)
+    if low == high:
+        ids = [pid for pid, _ in pairs]
+        return [SalaryBucket(min=low, max=high, count=ev.count("pay.distribution.0.count", ids), posting_ids=ids)]
+    width = (high - low) / buckets
+    result = []
+    for i in range(buckets):
+        start, end = low + i * width, low + (i + 1) * width
+        ids = [pid for pid, v in pairs if start <= v < end or (i == buckets - 1 and v == high)]
+        result.append(SalaryBucket(min=round(start, 2), max=round(end, 2),
+                                   count=ev.count(f"pay.distribution.{i}.count", ids), posting_ids=ids))
+    return result
+
+
+def fx_conversion(local: str, requested: str | None) -> FxConversion | None:
+    """A dated conversion if the user asked for another currency we have a rate for."""
+    if not requested or requested == local or local not in FX_PER_EUR or requested not in FX_PER_EUR:
+        return None
+    return FxConversion(
+        from_currency=local, to_currency=requested, rate=FX_PER_EUR[requested] / FX_PER_EUR[local],
+        rate_date=FX_RATES_DATE, source=FX_RATES_SOURCE,
+    )
+
+
+def pay_stats(postings: list[Posting], country: str, requested_currency: str | None, ev: Evidence) -> PayStats:
+    """Disclosed salaries only, annualised, in local currency (or converted if the user asked)."""
+    local = COUNTRY_CURRENCY.get(country, "")
+    floor = ANNUAL_PAY_FLOOR.get(country, 20_000)
+    fx = fx_conversion(local, requested_currency)
+    rate = fx.rate if fx else 1.0
+
+    has_pay = [p for p in postings if midpoint(p) is not None]
+    disclosed = [p for p in has_pay if not p.salary_is_predicted]
+    predicted = [p for p in has_pay if p.salary_is_predicted]
+    no_pay = [p.id for p in postings if midpoint(p) is None]
+
+    used: list[tuple[str, float]] = []
+    periods: dict[str, list[str]] = {}
+    excluded: list[str] = []
+    for posting in disclosed:
+        result = annualise(posting, floor)
+        if result is None:
+            excluded.append(posting.id)
+            continue
+        annual, period = result
+        used.append((posting.id, annual * rate))
+        periods.setdefault(period, []).append(posting.id)
+
+    used_ids = [pid for pid, _ in used]
+    all_ids = [p.id for p in postings]
+    median = p25 = p75 = spread = None
+    if used:
+        q1, q2, q3 = quartiles(sorted(v for _, v in used))
+        p25 = ev.value("pay.p25", round(q1, 2), used_ids)
+        median = ev.value("pay.median", round(q2, 2), used_ids)
+        p75 = ev.value("pay.p75", round(q3, 2), used_ids)
+        if len(used) >= 2 and q1 > 0:
+            spread = ev.value("pay.spread", round(q3 / q1, 3), used_ids)
+    share = len(disclosed) / len(postings) if postings else 0.0
+    return PayStats(
+        currency=fx.to_currency if fx else local,
+        disclosed_count=ev.count("pay.disclosed_count", [p.id for p in disclosed]),
+        predicted_only_count=ev.count("pay.predicted_only_count", [p.id for p in predicted]),
+        no_pay_count=ev.count("pay.no_pay_count", no_pay),
+        disclosure_share=ev.value("pay.disclosure_share", round(share, 4), all_ids) if postings else 0.0,
+        used_count=ev.count("pay.used_count", used_ids),
+        excluded_implausible=ev.count("pay.excluded_implausible", excluded),
+        periods={period: ev.count(f"pay.periods.{period}", ids) for period, ids in periods.items()},
+        median=median, p25=p25, p75=p75, spread=spread,
+        distribution=salary_buckets(used, ev),
+        fx=fx,
+        note=f"based on only {len(used)} postings" if 0 < len(used) < PAY_MEDIUM else (
+            "no disclosed pay" if not used else None),
+    )
+
+
+# --- Confidence ------------------------------------------------------------------
+
+ConfidenceKind = Literal["demand", "pay", "skills", "outlook"]
+PAY_HIGH, PAY_MEDIUM = 20, 8          # disclosed salaries (PLAN §6)
+COUNT_HIGH, COUNT_MEDIUM = 30, 10     # postings, for demand / skills / outlook (PLAN §6)
+
+
+def confidence_for(count: int, kind: ConfidenceKind, broadened_twice: bool = False,
+                   country_fallback: bool = False) -> tuple[Confidence, str]:
+    """(level, reason). High/Medium/Low by evidence count; Low if broadened twice or country fallback."""
+    high, medium = (PAY_HIGH, PAY_MEDIUM) if kind == "pay" else (COUNT_HIGH, COUNT_MEDIUM)
+    unit = "disclosed salaries" if kind == "pay" else "postings"
+    if country_fallback:
+        return "Low", f"{count} {unit}, but country-wide postings stand in for the local market"
+    if broadened_twice:
+        return "Low", f"{count} {unit}, but the search had to be broadened twice"
+    if count >= high:
+        return "High", f"{count} {unit} (High needs {high}+)"
+    if count >= medium:
+        return "Medium", f"{count} {unit} (Medium needs {medium}-{high - 1})"
+    return "Low", f"only {count} {unit} (fewer than {medium})"
+
+
+# --- Outlook (demand-side heuristic; candidate supply is not measured) -----------------
+
+LIMITED_POSTINGS = 10
+
+
+def outlook_points(kept: int, share_7d: float, distinct_employers: int, pay_spread: float | None) -> dict[str, int]:
+    """Demand points per signal: more, fresher, wider demand and wider pay spread = harder to hire."""
+    return {
+        "kept": 2 if kept >= 100 else 1 if kept >= 30 else 0,
+        "share_7d": 2 if share_7d >= 0.5 else 1 if share_7d >= 0.25 else 0,
+        "distinct_employers": 2 if distinct_employers >= 30 else 1 if distinct_employers >= 10 else 0,
+        "pay_spread": 1 if pay_spread is not None and pay_spread >= 1.5 else 0,
+    }
+
+
+def outlook_rating(kept: int, share_7d: float, distinct_employers: int, pay_spread: float | None,
+                   broadened: bool, country_fallback: bool) -> OutlookAssessment:
+    """Favourable (0-2 points) / Competitive (3-4) / Hard to fill (5-7), with a low-evidence guard.
+
+    Guard: with fewer than 10 postings, or country-wide postings as a proxy, a low score is a sign of
+    scarce data, not an easy market. If the search had to broaden, demand is scarce and specialised:
+    "Hard to fill". Otherwise the rating is never better than "Competitive". Both say "limited data".
+    """
+    points = outlook_points(kept, share_7d, distinct_employers, pay_spread)
+    total = sum(points.values())
+    rating: OutlookRating = "Hard to fill" if total >= 5 else "Competitive" if total >= 3 else "Favourable"
+    limited = kept < LIMITED_POSTINGS or country_fallback
+    if not limited:
+        basis = (f"{total}/7 demand points: {kept} postings, {share_7d:.0%} posted in the last 7 days, "
+                 f"{distinct_employers} employers, pay spread {pay_spread if pay_spread is not None else 'n/a'}")
+    elif broadened or country_fallback:
+        rating = "Hard to fill"
+        where = " (country-wide postings used as a proxy)" if country_fallback else ""
+        basis = f"Only {kept} postings even after broadening{where}; rating based on limited data"
+    else:
+        rating = "Competitive" if rating == "Favourable" else rating
+        basis = f"Only {kept} postings; rating based on limited data"
+    return OutlookAssessment(
+        rating=rating, total_points=total, points=points,
+        signals={"kept": kept, "share_7d": share_7d, "distinct_employers": distinct_employers,
+                 "pay_spread": pay_spread},
+        limited_data=limited, basis=basis,
+    )
+
+
+# --- All stats ---------------------------------------------------------------------
+
+
+def build_stats(postings: list[Posting], country: str, requested_currency: str | None, as_of: datetime,
+                fetch_attempt: int, country_fallback: bool, postings_fetched: int) -> MarketStats:
+    """Every number for the brief, each with the posting ids behind it (MarketStats.evidence)."""
+    ev = Evidence()
+    all_ids = [p.id for p in postings]
+    relevant = ev.count("postings_relevant", all_ids)
+    recency = recency_stats(postings, as_of, ev)
+    top, distinct, unknown = employer_stats(postings, ev)
+    pay = pay_stats(postings, country, requested_currency, ev)
+
+    broadened = fetch_attempt > 1
+    twice = fetch_attempt - 1 >= 2
+    demand, demand_why = confidence_for(relevant, "demand", twice, country_fallback)
+    pay_level, pay_why = confidence_for(pay.used_count, "pay", twice, country_fallback)
+    skills, skills_why = confidence_for(relevant, "skills", twice, country_fallback)
+    outlook_level, outlook_why = confidence_for(relevant, "outlook", twice, country_fallback)
+    outlook = outlook_rating(relevant, recency.share_7d, distinct, pay.spread, broadened, country_fallback)
+    for name in ("kept", "share_7d", "distinct_employers", "pay_spread"):
+        source = {"kept": "postings_relevant", "share_7d": "recency.share_7d",
+                  "distinct_employers": "distinct_employers", "pay_spread": "pay.spread"}[name]
+        if source in ev.paths:
+            ev.paths[f"outlook.signals.{name}"] = ev.paths[source]
+
+    return MarketStats(
+        as_of=as_of, postings_fetched=postings_fetched, postings_relevant=relevant,
+        recency=recency, top_employers=top, distinct_employers=distinct, unknown_employer=unknown, pay=pay,
+        confidence=ConfidenceLevels(
+            demand=demand, pay=pay_level, skills=skills, outlook=outlook_level,
+            reasons={"demand": demand_why, "pay": pay_why, "skills": skills_why, "outlook": outlook_why},
+        ),
+        outlook=outlook,
+        evidence=ev.paths,
+    )

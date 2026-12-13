@@ -98,12 +98,100 @@ class Posting(BaseModel):
     url: str                         # link to the ad (evidence)
 
 
+# --- Market stats (computed in code, Phase 3) ------------------------------------
+# Every number here comes from Python over the postings. `MarketStats.evidence` maps each
+# number's path (e.g. "pay.median") to the posting ids behind it.
+
+Confidence = Literal["High", "Medium", "Low"]
+OutlookRating = Literal["Favourable", "Competitive", "Hard to fill"]
+
+
+class RecencyStats(BaseModel):
+    le_7d: int                       # posted in the last 7 days (cumulative buckets)
+    le_14d: int                      # ... last 14 days (includes le_7d)
+    le_30d: int                      # ... last 30 days (includes le_14d)
+    older: int                       # more than 30 days old
+    unknown_date: int                # no posting date
+    share_7d: float                  # le_7d / postings with a known date (0..1)
+
+
+class EmployerCount(BaseModel):
+    name: str                        # display name as first seen
+    count: int                       # postings from this employer
+    posting_ids: list[str]
+
+
+class SalaryBucket(BaseModel):
+    min: float                       # annualised, in the reported currency
+    max: float
+    count: int
+    posting_ids: list[str]
+
+
+class FxConversion(BaseModel):
+    from_currency: str
+    to_currency: str
+    rate: float                      # multiply local amounts by this
+    rate_date: str
+    source: str
+
+
+class PayStats(BaseModel):
+    currency: str                    # local currency, or the requested one if converted
+    period: Literal["annual"] = "annual"
+    disclosed_count: int             # employer-disclosed salary (Adzuna estimates never count)
+    predicted_only_count: int        # only Adzuna's estimate: counted, never used
+    no_pay_count: int
+    disclosure_share: float          # disclosed / all postings (0..1)
+    used_count: int                  # disclosed AND a plausible amount: these feed the numbers below
+    excluded_implausible: int        # disclosed but an ambiguous range (max > 8x min) or implausible amount
+    periods: dict[str, int]          # detected period of the used salaries: hourly/daily/monthly/annual
+    median: float | None             # of salary midpoints, annualised
+    p25: float | None
+    p75: float | None
+    spread: float | None             # p75 / p25
+    distribution: list[SalaryBucket]
+    fx: FxConversion | None = None
+    note: str | None = None          # e.g. "based on only 5 postings"
+
+
+class ConfidenceLevels(BaseModel):
+    demand: Confidence
+    pay: Confidence
+    skills: Confidence               # Phase 4 replaces this with the skills evidence count
+    outlook: Confidence
+    reasons: dict[str, str]          # why each level, e.g. "74 postings (High needs 30+)"
+
+
+class OutlookAssessment(BaseModel):
+    rating: OutlookRating            # demand-side heuristic; candidate supply is not measured
+    total_points: int                # 0..7
+    points: dict[str, int]           # per signal
+    signals: dict[str, float | int | None]  # kept, share_7d, distinct_employers, pay_spread
+    limited_data: bool               # kept < 10 or country fallback: the guard applied
+    basis: str                       # plain-language basis; the brief's reason must reflect it
+
+
+class MarketStats(BaseModel):
+    as_of: datetime                  # "now" used for recency, so reruns give the same numbers
+    postings_fetched: int            # raw fetched across attempts (traced via fetch_log, not evidence)
+    postings_relevant: int           # postings the stats are computed on
+    recency: RecencyStats
+    top_employers: list[EmployerCount]
+    distinct_employers: int
+    unknown_employer: int            # postings with no company name
+    pay: PayStats
+    confidence: ConfidenceLevels
+    outlook: OutlookAssessment
+    evidence: dict[str, list[str]]   # number path -> posting ids behind it
+
+
 # --- Brief (filled in Phase 4; defined now for the state and the API contract) ---
 
 
 class Insight(BaseModel):
     finding: str = Field(description="One specific finding, using only numbers from the provided stats.")
-    confidence: Literal["High", "Medium", "Low"] = Field(description="Set in code from the evidence count.")
+    confidence: Confidence = Field(description="Set in code from the evidence count.")
     postings_behind: int = Field(ge=0, description="How many postings support this finding.")
 
 
@@ -114,7 +202,7 @@ class Recommendations(BaseModel):
 
 
 class Outlook(BaseModel):
-    rating: Literal["Favourable", "Competitive", "Hard to fill"]
+    rating: OutlookRating
     reason: str = Field(description="One line explaining the rating.")
 
 
@@ -161,7 +249,7 @@ class AgentState(TypedDict):
     batch_results: Annotated[list[dict[str, Any]], operator.add]  # per-batch LLM results from Send (Phase 4)
     relevant_ids: list[str]                                 # posting ids judged relevant (Phase 4)
     skills: list[dict[str, Any]]                            # merged skill counts (Phase 4)
-    stats: dict[str, Any] | None                            # code-computed numbers (Phase 3)
+    stats: MarketStats | None                               # code-computed numbers + evidence (Phase 3)
     brief: MarketBrief | None                               # the final brief (Phase 4)
     timings: Annotated[list[dict[str, Any]], operator.add]  # {"node", "ms"} per node run
     run_notes: Annotated[list[str], operator.add]           # human-readable notes about the run
@@ -199,6 +287,8 @@ CHECKPOINT_TYPES: list[tuple[str, str]] = [
     ("scout.state", name)
     for name in (
         "HiringRequest", "ClarityCheck", "SearchPlan", "BroadenTitles", "WiderLocation", "Posting",
+        "RecencyStats", "EmployerCount", "SalaryBucket", "FxConversion", "PayStats", "ConfidenceLevels",
+        "OutlookAssessment", "MarketStats",
         "Insight", "Recommendations", "Outlook", "RunNotes", "MarketBrief",
     )
 ]

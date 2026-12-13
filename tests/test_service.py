@@ -60,7 +60,8 @@ def test_clear_request_runs_straight_through(monkeypatch: pytest.MonkeyPatch) ->
         assert "interrupt" not in types
         assert types[-1] == "done"
         assert [e.data["node"] for e in events if e.type == "progress"] == [
-            "intake", "assess_clarity", "plan_search", "fetch_agent", "tools", "fetch_agent", "collect_postings"
+            "intake", "assess_clarity", "plan_search", "fetch_agent", "tools", "fetch_agent", "collect_postings",
+            "compute_stats",
         ]
         assert len(state["postings"]) == 50          # 2 titles x 25 postings, all kept
         assert state["request"]["raw_text"] == "Software Engineer, Austin"
@@ -323,5 +324,23 @@ def test_progress_events_carry_the_attempt_detail(monkeypatch: pytest.MonkeyPatc
         events, _ = await run_to_end(service, "Software Engineer, Austin")
         collected = next(e for e in events if e.type == "progress" and e.data["node"] == "collect_postings")
         assert collected.data["detail"] == "Attempt 1: 2 title(s), 50 fetched → 50 unique → 50 kept"
+
+    asyncio.run(scenario())
+
+
+def test_stats_are_computed_last_and_traceable(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(monkeypatch, [CLEAR])
+
+    async def scenario() -> None:
+        events, state = await run_to_end(service, "Software Engineer, Austin")
+        progress = [e.data["node"] for e in events if e.type == "progress"]
+        assert progress[-1] == "compute_stats"
+        stats = state["stats"]
+        ids = {p["id"] for p in state["postings"]}
+        assert stats["postings_relevant"] == 50
+        assert stats["pay"]["currency"] == "USD" and stats["pay"]["used_count"] == 18
+        assert set(stats["evidence"]["pay.median"]) <= ids
+        assert any(n.startswith("Pay: median USD") for n in state["run_notes"])
+        assert any(n.startswith("Outlook: ") for n in state["run_notes"])
 
     asyncio.run(scenario())

@@ -65,4 +65,4 @@ def test_route_enough_counts_kept_postings() -> None:
 
     kept_12 = [Posting.model_validate(fake_posting(i)) for i in range(12)]
     assert route_enough({"postings": kept_12, "fetch_attempt": 1}) == "broaden"
-    assert route_enough({"postings": kept_12, "fetch_attempt": 3}) == "__end__"
+    assert route_enough({"postings": kept_12, "fetch_attempt": 3}) == "compute_stats"

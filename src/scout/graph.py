@@ -1,12 +1,12 @@
 """Builds and compiles the LangGraph StateGraph.
 
-Phase 2 shape:
+Shape (Phases 1-3):
 
     START -> intake -> assess_clarity --[route_clarity]--> clarify (interrupt) -> assess_clarity
                                                      \\--> plan_search -> fetch_agent
     fetch_agent --[route_tools]--> tools (ToolNode) -> fetch_agent
                              \\--> collect_postings --[route_enough]--> broaden -> fetch_agent
-                                                                  \\--> END   (compute_stats in Phase 3)
+                                                                  \\--> compute_stats -> END
 """
 
 from typing import Literal
@@ -27,6 +27,7 @@ from scout.nodes.collect import collect_postings
 from scout.nodes.fetch_agent import fetch_agent, run_tools, tool_rounds
 from scout.nodes.intake import intake
 from scout.nodes.plan import plan_search
+from scout.nodes.stats import compute_stats
 from scout.state import CHECKPOINT_TYPES, AgentState
 
 MAX_CLARIFY_ROUNDS = 2
@@ -51,14 +52,14 @@ def route_tools(state: AgentState) -> Literal["tools", "collect_postings"]:
     return "collect_postings"
 
 
-def route_enough(state: AgentState) -> Literal["broaden", "__end__"]:
+def route_enough(state: AgentState) -> Literal["broaden", "compute_stats"]:
     """Enough postings, or broaden (max MAX_FETCH_RETRIES times)?"""
     settings = get_settings()
     # state["postings"] holds only KEPT postings (deduped + passed the title filter), never raw fetched.
     kept = len(state["postings"])
     if needs_broaden(kept, state["fetch_attempt"], settings.min_postings, settings.max_fetch_retries):
         return "broaden"
-    return END
+    return "compute_stats"
 
 
 def default_checkpointer() -> InMemorySaver:
@@ -77,6 +78,7 @@ def build_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
     builder.add_node("tools", run_tools)
     builder.add_node("collect_postings", collect_postings)
     builder.add_node("broaden", broaden)
+    builder.add_node("compute_stats", compute_stats)
 
     builder.add_edge(START, "intake")
     builder.add_edge("intake", "assess_clarity")
@@ -85,6 +87,7 @@ def build_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
     builder.add_edge("plan_search", "fetch_agent")
     builder.add_conditional_edges("fetch_agent", route_tools, ["tools", "collect_postings"])
     builder.add_edge("tools", "fetch_agent")
-    builder.add_conditional_edges("collect_postings", route_enough, ["broaden", END])
+    builder.add_conditional_edges("collect_postings", route_enough, ["broaden", "compute_stats"])
     builder.add_edge("broaden", "fetch_agent")
+    builder.add_edge("compute_stats", END)
     return builder.compile(checkpointer=checkpointer)
