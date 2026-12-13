@@ -80,7 +80,8 @@ Progress `node` values, in the usual order (`label` is the human-readable text):
 | `tools` | Postings fetched (ToolNode runs the searches concurrently) | 2 |
 | `collect_postings` | Postings merged (dedupe, title filter, pay counts) | 2 |
 | `broaden` | Search broadened (only when too few postings were kept; at most twice) | 2 |
-| `analyse_batch` (×N), `merge_analysis`, `compute_stats`, `write_brief`, `render` | … | 3–4 |
+| `compute_stats` | Market numbers computed (demand, pay, confidence, outlook; no LLM) | 3 |
+| `analyse_batch` (×N), `merge_analysis`, `write_brief`, `render` | … | 4 |
 
 New nodes appear as the graph grows. The client must render any unknown `node` using its `label`.
 
@@ -192,7 +193,6 @@ interface Posting {
   contract_time: string | null; url: string;
 }
 
-// Provisional until Phases 3–4 (field names will be kept; more fields may be added).
 interface FetchAttempt {
   attempt: number; scope: "local" | "country"; titles: string[]; location: string | null; country: string | null; max_days_old: number | null;
   model_calls: { what: string; pages: number }[]; fetched_by_code: string[];
@@ -200,18 +200,41 @@ interface FetchAttempt {
   available: Record<string, number>; errors: string[];
 }
 
+// Computed in code by compute_stats (Phase 3). Phase 1 field names are unchanged; the rest was added.
 interface Stats {
-  postings_fetched: number; postings_relevant: number;
-  recency: { le_7d: number; le_14d: number; le_30d: number };
-  top_employers: { name: string; count: number }[];
+  as_of: string;                                   // "now" used for recency (ISO)
+  postings_fetched: number;                        // raw, across attempts (see fetch_log)
+  postings_relevant: number;                       // postings the stats are computed on
+  recency: { le_7d: number; le_14d: number; le_30d: number;     // cumulative: le_7d ⊂ le_14d ⊂ le_30d
+             older: number; unknown_date: number; share_7d: number };   // share_7d = le_7d / dated (0..1)
+  top_employers: { name: string; count: number; posting_ids: string[] }[];   // top 5
+  distinct_employers: number; unknown_employer: number;
   pay: {
-    currency: string; period: "annual";
-    disclosed_count: number; disclosure_share: number;          // 0..1
-    median: number | null; p25: number | null; p75: number | null;
-    distribution: { min: number; max: number; count: number }[];
+    currency: string; period: "annual";            // local currency, or the requested one if converted
+    disclosed_count: number; predicted_only_count: number; no_pay_count: number;
+    disclosure_share: number;                      // disclosed / all (0..1); Adzuna estimates never count
+    used_count: number;                            // disclosed with a usable amount: feeds median/P25/P75
+    excluded_implausible: number;                  // ambiguous range (max > 8x min) or implausible amount
+    periods: Partial<Record<"hourly" | "daily" | "monthly" | "annual", number>>;   // detected, before annualising
+    median: number | null; p25: number | null; p75: number | null; spread: number | null;  // spread = p75/p25
+    distribution: { min: number; max: number; count: number; posting_ids: string[] }[];   // 6 equal-width buckets
+    fx: { from_currency: string; to_currency: string; rate: number; rate_date: string; source: string } | null;
+    note: string | null;                           // "based on only N postings" (< 8) or "no disclosed pay"
   };
-  confidence: { demand: Confidence; pay: Confidence; skills: Confidence };
+  confidence: { demand: Confidence; pay: Confidence; skills: Confidence; outlook: Confidence;
+                reasons: Record<"demand" | "pay" | "skills" | "outlook", string> };
+  outlook: {
+    rating: "Favourable" | "Competitive" | "Hard to fill";   // demand-side heuristic; supply not measured
+    total_points: number;                          // 0..7
+    points: Record<"kept" | "share_7d" | "distinct_employers" | "pay_spread", number>;
+    signals: { kept: number; share_7d: number; distinct_employers: number; pay_spread: number | null };
+    limited_data: boolean;                         // < 10 postings or country fallback: guard applied
+    basis: string;                                 // e.g. "Only 7 postings even after broadening; rating based on limited data"
+  };
+  evidence: Record<string, string[]>;              // number path -> posting ids, e.g. "pay.median", "recency.le_7d",
+                                                   // "top_employers.0.count", "pay.distribution.2.count"
 }
+// Provisional until Phase 4.
 interface SkillCount { skill: string; count: number; share: number }   // count = postings mentioning it
 
 type Confidence = "High" | "Medium" | "Low";
@@ -229,7 +252,7 @@ interface MarketBrief {
   };
 }
 ```
-Every number in `MarketBrief` and `Stats` is computed in code from the postings; the LLM only writes the wording.
+Every number in `MarketBrief` and `Stats` is computed in code from the postings; the LLM only writes the wording. `Stats.evidence` names the postings behind each number, so the Evidence tab can filter to them and the brief's number validator can trace them. Every number except `postings_fetched` (traced via `fetch_log`) has an entry when it is non-zero.
 
 ## Errors
 
