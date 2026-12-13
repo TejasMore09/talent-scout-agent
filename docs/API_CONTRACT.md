@@ -62,7 +62,7 @@ The stream closes after an `interrupt`, a `done` or an `error` event.
 
 | `type` | `data` | When |
 |---|---|---|
-| `progress` | `{ "node": string, "label": string, "ms": number }` | After each step finishes |
+| `progress` | `{ "node": string, "label": string, "ms": number, "detail": string \| null }` | After each step finishes. `detail` is the step's main run note, e.g. "Attempt 1: 4 title(s), 101 fetched → 92 unique → 74 kept (18 unrelated titles dropped)" |
 | `interrupt` | `{ "questions": string[] (1–3), "round": 1 \| 2 }` | The agent needs answers; the status is now `awaiting_input` |
 | `brief` | `{ "brief": MarketBrief }` | The brief is ready (from Phase 4), just before `done` |
 | `done` | `{ "summary": RunSummary }` | The run completed |
@@ -76,7 +76,10 @@ Progress `node` values, in the usual order (`label` is the human-readable text):
 | `assess_clarity` | Clarity checked | 1 |
 | `clarify` | Answers recorded | 1 |
 | `plan_search` | Search planned | 1 |
-| `fetch` / `fetch_agent`, `tools`, `collect_postings`, `broaden` | Postings fetched / … | 1–2 |
+| `fetch_agent` | Choosing searches (the model picks titles and pages; runs again after each tool round) | 2 |
+| `tools` | Postings fetched (ToolNode runs the searches concurrently) | 2 |
+| `collect_postings` | Postings merged (dedupe, title filter, pay counts) | 2 |
+| `broaden` | Search broadened (only when too few postings were kept; at most twice) | 2 |
 | `analyse_batch` (×N), `merge_analysis`, `compute_stats`, `write_brief`, `render` | … | 3–4 |
 
 New nodes appear as the graph grows. The client must render any unknown `node` using its `label`.
@@ -87,8 +90,9 @@ New nodes appear as the graph grows. The client must render any unknown `node` u
   "role": "Data Analyst",
   "location": "Bangalore",
   "plan": { "title_variants": ["Data Analyst", "Business Data Analyst", "BI Analyst"], "location": "Bangalore",
-            "country_code": "in", "max_days_old": 30, "target_postings": 100 },
-  "postings": 50,
+            "country_code": "in", "max_days_old": 30, "target_postings": 100, "seniority": null, "work_mode": null },
+  "postings": 74,
+  "fetch_attempts": 1,
   "clarify_rounds": 0,
   "assumptions": [],
   "errors": []
@@ -120,19 +124,38 @@ Response `200`:
   "request": { "raw_text": "Engineer, Texas", "role": "Engineer", "location": "Texas", "seniority": null,
                "work_mode": null, "currency": null, "country": null },
   "plan": { "title_variants": ["Software Engineer", "Software Developer"], "location": "Austin, TX",
-            "country_code": "us", "max_days_old": 30, "target_postings": 100 },
+            "country_code": "us", "max_days_old": 30, "target_postings": 100,
+            "seniority": "fresher", "work_mode": "remote" },
   "qa_log": [ { "question": "What engineering discipline…?", "answer": "Software engineer" } ],
   "assumptions": [],
   "postings": [ "Posting", "…" ],
+  "fetch_log": [ "FetchAttempt", "…" ],
   "stats": "Stats | null",
   "skills": [ "SkillCount", "…" ],
   "brief": "MarketBrief | null",
   "run_notes": [ "Search plan: Software Engineer, … in Austin, TX (us), last 30 days" ],
   "errors": [ "fetch: Adzuna HTTP 503 on page 2 after 3 attempts" ],
-  "timings": [ { "node": "intake", "ms": 3261 }, { "node": "fetch", "ms": 2168 } ]
+  "timings": [ { "node": "intake", "ms": 3261 }, { "node": "tools", "ms": 2168 } ]
 }
 ```
-`errors` merges fetch errors and step errors. Errors: `404 run_not_found`.
+`postings` holds only the postings kept after dedupe and the title filter. `errors` merges fetch errors and step errors. Errors: `404 run_not_found`.
+
+`plan.seniority` / `plan.work_mode` record what the user asked for; they are never used as search terms (the search uses base titles), and an assumption says so.
+
+`FetchAttempt` (one per fetch attempt; at most 3: the first search plus 2 broadens):
+```json
+{
+  "attempt": 1,
+  "titles": ["Data Analyst", "Business Intelligence Analyst", "BI Analyst", "Data Analytics Specialist"],
+  "location": "Bangalore", "country": "in", "max_days_old": 30,
+  "model_calls": [ { "what": "Data Analyst", "pages": 1 }, { "what": "BI Analyst", "pages": 1 } ],
+  "fetched_by_code": ["Business Intelligence Analyst"],
+  "fetched": 101, "new_unique": 92, "dropped_by_title": 18, "kept": 74,
+  "available": { "Data Analyst": 197, "BI Analyst": 28 },
+  "errors": []
+}
+```
+`fetched_by_code` lists planned titles the model did not search, which code searched instead. `kept` is the running total of kept postings after this attempt.
 
 ### `GET /runs?limit=50`: past runs
 Response `200`: `{ "runs": RunRecord[] }`, newest first.
@@ -166,6 +189,13 @@ interface Posting {
 }
 
 // Provisional until Phases 3–4 (field names will be kept; more fields may be added).
+interface FetchAttempt {
+  attempt: number; titles: string[]; location: string | null; country: string | null; max_days_old: number | null;
+  model_calls: { what: string; pages: number }[]; fetched_by_code: string[];
+  fetched: number; new_unique: number; dropped_by_title: number; kept: number;
+  available: Record<string, number>; errors: string[];
+}
+
 interface Stats {
   postings_fetched: number; postings_relevant: number;
   recency: { le_7d: number; le_14d: number; le_30d: number };
