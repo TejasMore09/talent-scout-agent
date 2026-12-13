@@ -25,6 +25,7 @@ export interface TimelineStep {
   node: string;
   label: string;
   ms: number;
+  detail?: string | null; // the step's main run note, when the backend sends one
 }
 
 export interface RunStreamState {

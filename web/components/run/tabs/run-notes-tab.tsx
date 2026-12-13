@@ -1,10 +1,11 @@
 /** Run notes: everything the agent asked, assumed, fetched, got wrong, and how long it took. */
 import type { ReactNode } from "react";
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, Globe, MapPin } from "lucide-react";
 
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import type { RunDetail } from "@/lib/api/types";
+import type { FetchAttempt, RunDetail } from "@/lib/api/types";
 import { formatDuration } from "@/lib/format";
 import { nodeLabel } from "@/lib/graph-nodes";
 
@@ -31,11 +32,92 @@ function BulletList({ items, empty }: { items: string[]; empty: string }) {
   );
 }
 
+function FetchAttemptItem({ attempt }: { attempt: FetchAttempt }) {
+  const country = attempt.scope === "country";
+  const where = country
+    ? `All of ${attempt.country?.toUpperCase() ?? "the country"}`
+    : `${attempt.location || "Any location"}${attempt.country ? ` (${attempt.country.toUpperCase()})` : ""}`;
+  const funnel = [
+    { label: "Fetched", value: attempt.fetched },
+    { label: "New unique", value: attempt.new_unique },
+    { label: "Dropped by title", value: attempt.dropped_by_title },
+    { label: "Kept so far", value: attempt.kept },
+  ];
+  const available = Object.entries(attempt.available);
+
+  return (
+    <li className={country ? "rounded-lg border border-warning/40 bg-warning-soft/40 p-3" : "rounded-lg border p-3"}>
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <span className="font-medium">Attempt {attempt.attempt}</span>
+        {country ? (
+          <Badge variant="outline" className="border-warning/30 bg-warning-soft text-warning">
+            <Globe aria-hidden="true" />
+            Country-wide fallback
+          </Badge>
+        ) : (
+          <Badge variant="outline">
+            <MapPin aria-hidden="true" />
+            Local
+          </Badge>
+        )}
+        <span className="text-muted-foreground">
+          {where}
+          {attempt.max_days_old !== null && ` · last ${attempt.max_days_old} days`}
+        </span>
+      </div>
+      <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+        <dt className="text-muted-foreground">Titles</dt>
+        <dd>{attempt.titles.join(", ") || "—"}</dd>
+        <dt className="text-muted-foreground">Model searched</dt>
+        <dd>
+          {attempt.model_calls.length === 0
+            ? "—"
+            : attempt.model_calls
+                .map((call) => `${call.what} (${call.pages} ${call.pages === 1 ? "page" : "pages"})`)
+                .join(", ")}
+        </dd>
+        {attempt.fetched_by_code.length > 0 && (
+          <>
+            <dt className="text-muted-foreground">Searched by code</dt>
+            <dd>{attempt.fetched_by_code.join(", ")}</dd>
+          </>
+        )}
+        {available.length > 0 && (
+          <>
+            <dt className="text-muted-foreground">Adzuna total</dt>
+            <dd>{available.map(([search, count]) => `${search}: ${count}`).join(", ")}</dd>
+          </>
+        )}
+      </dl>
+      <dl className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {funnel.map((item) => (
+          <div key={item.label} className="flex flex-col-reverse rounded-md bg-muted/60 px-2 py-1.5 text-center">
+            <dt className="text-xs text-muted-foreground">{item.label}</dt>
+            <dd className="font-semibold tabular-nums">{item.value}</dd>
+          </div>
+        ))}
+      </dl>
+      {attempt.errors.length > 0 && (
+        <ul className="mt-3 space-y-1">
+          {attempt.errors.map((error, index) => (
+            <li key={`${index}-${error}`} className="flex gap-2 text-destructive">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <span className="font-mono text-xs leading-relaxed">{error}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
 export function RunNotesTab({ detail }: { detail: RunDetail }) {
   const { qa_log: qaLog, plan, timings, errors, brief } = detail;
   const totalMs = timings.reduce((sum, timing) => sum + timing.ms, 0);
   const slowestMs = Math.max(...timings.map((timing) => timing.ms), 1);
   const assumptions = [...new Set([...detail.assumptions, ...(brief?.run_notes.assumptions ?? [])])];
+  const fetchLog = detail.fetch_log;
+  const attemptCount = new Set(fetchLog.map((attempt) => attempt.attempt)).size;
 
   return (
     <div className="grid gap-6 lg:grid-cols-2">
@@ -63,9 +145,14 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
       <NoteCard title="Search and fetching">
         <dl className="grid grid-cols-3 gap-2 text-center">
           {[
-            { label: "Fetch attempts", value: brief?.run_notes.fetch_attempts },
-            { label: "Fetched", value: brief?.run_notes.postings_fetched ?? detail.stats?.postings_fetched },
-            { label: "Relevant", value: brief?.run_notes.postings_relevant ?? detail.stats?.postings_relevant },
+            { label: "Fetch attempts", value: fetchLog.length > 0 ? attemptCount : brief?.run_notes.fetch_attempts },
+            {
+              label: "Fetched",
+              value:
+                detail.stats?.postings_fetched ??
+                (fetchLog.length > 0 ? fetchLog.reduce((sum, attempt) => sum + attempt.fetched, 0) : undefined),
+            },
+            { label: "Relevant", value: detail.stats?.postings_relevant ?? brief?.run_notes.postings_relevant },
           ].map((item) => (
             <div key={item.label} className="flex flex-col-reverse rounded-lg bg-muted/60 p-3">
               <dt className="text-xs text-muted-foreground">{item.label}</dt>
@@ -92,6 +179,23 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
           </div>
         )}
       </NoteCard>
+
+      <div className="lg:col-span-2">
+        <NoteCard
+          title="Fetch attempts"
+          description="Each search: the first one, then at most two broadened retries. Kept is a running total."
+        >
+          {fetchLog.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No searches ran.</p>
+          ) : (
+            <ol className="grid gap-3 xl:grid-cols-2">
+              {fetchLog.map((attempt, index) => (
+                <FetchAttemptItem key={`${attempt.attempt}-${attempt.scope}-${index}`} attempt={attempt} />
+              ))}
+            </ol>
+          )}
+        </NoteCard>
+      </div>
 
       <NoteCard title="Errors" description="Failed fetches and steps. The run carries on where it safely can.">
         {errors.length === 0 ? (
