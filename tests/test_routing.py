@@ -42,3 +42,27 @@ def test_normalise_answers() -> None:
     assert normalise_answers(["a", "b", "c"], 2) == ["a", "b"]
     assert normalise_answers(None, 1) == [""]
     assert normalise_answers(["﻿Software"], 1) == ["Software"]
+
+
+# --- Phase 2 routers -----------------------------------------------------------------
+
+
+def test_route_tools_runs_tools_only_when_the_model_asked() -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from scout.graph import route_tools
+
+    call = {"name": "search_jobs", "args": {"what": "x"}, "id": "1", "type": "tool_call"}
+    assert route_tools({"messages": [HumanMessage("go"), AIMessage("", tool_calls=[call])]}) == "tools"
+    assert route_tools({"messages": [HumanMessage("go"), AIMessage("done")]}) == "collect_postings"
+    assert route_tools({"messages": [HumanMessage("go")]}) == "collect_postings"  # LLM failed
+
+
+def test_route_enough_counts_kept_postings() -> None:
+    from scout.graph import route_enough
+    from scout.state import Posting
+    from tests.fakes import fake_posting
+
+    kept_12 = [Posting.model_validate(fake_posting(i)) for i in range(12)]
+    assert route_enough({"postings": kept_12, "fetch_attempt": 1}) == "broaden"
+    assert route_enough({"postings": kept_12, "fetch_attempt": 3}) == "__end__"

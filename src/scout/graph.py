@@ -1,22 +1,30 @@
 """Builds and compiles the LangGraph StateGraph.
 
-Phase 1 shape:
+Phase 2 shape:
 
     START -> intake -> assess_clarity --[route_clarity]--> clarify (interrupt) -> assess_clarity
-                                                     \\--> plan_search -> fetch -> END
+                                                     \\--> plan_search -> fetch_agent
+    fetch_agent --[route_tools]--> tools (ToolNode) -> fetch_agent
+                             \\--> collect_postings --[route_enough]--> broaden -> fetch_agent
+                                                                  \\--> END   (compute_stats in Phase 3)
 """
 
 from typing import Literal
 
+from langchain_core.messages import AIMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver  # the PDF's MemorySaver (same class)
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from scout.analysis import needs_broaden
+from scout.config import get_settings
+from scout.nodes.broaden import broaden
 from scout.nodes.clarify import clarify
 from scout.nodes.clarity import assess_clarity
-from scout.nodes.fetch import fetch
+from scout.nodes.collect import collect_postings
+from scout.nodes.fetch_agent import fetch_agent, run_tools, tool_rounds
 from scout.nodes.intake import intake
 from scout.nodes.plan import plan_search
 from scout.state import CHECKPOINT_TYPES, AgentState
@@ -33,6 +41,26 @@ def route_clarity(state: AgentState) -> Literal["clarify", "plan_search"]:
     return "plan_search"
 
 
+def route_tools(state: AgentState) -> Literal["tools", "collect_postings"]:
+    """Run tools while the model's last reply asks for them and the round cap allows."""
+    messages = state["messages"]
+    last = messages[-1] if messages else None
+    wants_tools = isinstance(last, AIMessage) and bool(last.tool_calls)
+    if wants_tools and tool_rounds(messages) <= get_settings().max_tool_rounds:
+        return "tools"
+    return "collect_postings"
+
+
+def route_enough(state: AgentState) -> Literal["broaden", "__end__"]:
+    """Enough postings, or broaden (max MAX_FETCH_RETRIES times)?"""
+    settings = get_settings()
+    # state["postings"] holds only KEPT postings (deduped + passed the title filter), never raw fetched.
+    kept = len(state["postings"])
+    if needs_broaden(kept, state["fetch_attempt"], settings.min_postings, settings.max_fetch_retries):
+        return "broaden"
+    return END
+
+
 def default_checkpointer() -> InMemorySaver:
     """In-memory checkpointer for the CLI and tests. Our Pydantic models are allowlisted for loading."""
     return InMemorySaver(serde=JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_TYPES))
@@ -45,12 +73,18 @@ def build_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
     builder.add_node("assess_clarity", assess_clarity)
     builder.add_node("clarify", clarify)
     builder.add_node("plan_search", plan_search)
-    builder.add_node("fetch", fetch)
+    builder.add_node("fetch_agent", fetch_agent)
+    builder.add_node("tools", run_tools)
+    builder.add_node("collect_postings", collect_postings)
+    builder.add_node("broaden", broaden)
 
     builder.add_edge(START, "intake")
     builder.add_edge("intake", "assess_clarity")
     builder.add_conditional_edges("assess_clarity", route_clarity, ["clarify", "plan_search"])
     builder.add_edge("clarify", "assess_clarity")
-    builder.add_edge("plan_search", "fetch")
-    builder.add_edge("fetch", END)
+    builder.add_edge("plan_search", "fetch_agent")
+    builder.add_conditional_edges("fetch_agent", route_tools, ["tools", "collect_postings"])
+    builder.add_edge("tools", "fetch_agent")
+    builder.add_conditional_edges("collect_postings", route_enough, ["broaden", END])
+    builder.add_edge("broaden", "fetch_agent")
     return builder.compile(checkpointer=checkpointer)

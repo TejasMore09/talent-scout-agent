@@ -51,6 +51,32 @@ class SearchPlan(BaseModel):
     country_code: str = Field(description="Two-letter Adzuna country code, lowercase, e.g. 'in', 'us', 'gb'.")
     max_days_old: int = Field(default=30, ge=1, le=90, description="Only postings from the last N days.")
     target_postings: int = Field(default=100, ge=10, le=300, description="How many postings we aim to analyse.")
+    seniority: str | None = Field(
+        default=None,
+        description="Seniority the user asked for (e.g. 'fresher', 'senior'). Kept for analysis, NEVER put in titles.",
+    )
+    work_mode: str | None = Field(
+        default=None,
+        description="remote, onsite or hybrid if the user asked. Kept for analysis, NEVER put in titles.",
+    )
+
+
+class BroadenTitles(BaseModel):
+    """Extra job titles to try when a search returned too few postings."""
+
+    titles: list[str] = Field(
+        min_length=1, max_length=3,
+        description="1-3 related job titles employers post for the same work, not already tried. No seniority words.",
+    )
+
+
+class WiderLocation(BaseModel):
+    """A wider area to search when a city returned too few postings."""
+
+    location: str = Field(
+        description="The state, region or metro area that contains the location, as typed into a job site. "
+        "Empty string if the location is already a state, region or whole country.",
+    )
 
 
 # --- Postings -------------------------------------------------------------------
@@ -123,9 +149,11 @@ class AgentState(TypedDict):
     qa_log: Annotated[list[dict[str, str]], operator.add]   # {"question", "answer"} pairs, appended
     assumptions: Annotated[list[str], operator.add]         # assumptions we made, shown in run notes
     plan: SearchPlan | None                                 # the search plan
-    messages: Annotated[list[Any], add_messages]            # tool-calling conversation (Phase 2)
-    postings: list[Posting]                                 # deduped postings fetched so far
+    messages: Annotated[list[Any], add_messages]            # fetch agent's tool conversation, cleared per attempt
+    search_titles: list[str]                                # titles to search in the current fetch attempt
+    postings: list[Posting]                                 # KEPT postings: deduped + passed the title filter
     fetch_attempt: int                                      # 1 = first fetch; up to 1 + 2 broadens
+    fetch_log: Annotated[list[dict[str, Any]], operator.add]  # one entry per fetch attempt (counts, query, errors)
     fetch_errors: Annotated[list[str], operator.add]        # Adzuna failures (rate limit, timeout...)
     errors: Annotated[list[str], operator.add]              # LLM/node failures, prefixed by node
     batch_results: Annotated[list[dict[str, Any]], operator.add]  # per-batch LLM results from Send (Phase 4)
@@ -147,8 +175,10 @@ def initial_state(raw_text: str, country: str | None = None, currency: str | Non
         "assumptions": [],
         "plan": None,
         "messages": [],
+        "search_titles": [],
         "postings": [],
         "fetch_attempt": 0,
+        "fetch_log": [],
         "fetch_errors": [],
         "errors": [],
         "batch_results": [],
@@ -165,7 +195,7 @@ def initial_state(raw_text: str, country: str | None = None, currency: str | Non
 CHECKPOINT_TYPES: list[tuple[str, str]] = [
     ("scout.state", name)
     for name in (
-        "HiringRequest", "ClarityCheck", "SearchPlan", "Posting",
+        "HiringRequest", "ClarityCheck", "SearchPlan", "BroadenTitles", "WiderLocation", "Posting",
         "Insight", "Recommendations", "Outlook", "RunNotes", "MarketBrief",
     )
 ]

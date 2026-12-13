@@ -42,7 +42,8 @@ def ask(questions: list[str], round_number: int) -> list[str]:
 
 def print_event(event: RunEvent) -> None:
     if event.type == "progress":
-        print(f"  [ok] {event.data['label']} ({event.data['ms']} ms)")
+        detail = f" - {event.data['detail']}" if event.data.get("detail") else ""
+        print(f"  [ok] {event.data['label']} ({event.data['ms']} ms){detail}")
     elif event.type == "error":
         print(f"  [error] {event.data['code']}: {event.data['message']}")
 
@@ -59,6 +60,10 @@ def print_result(state: dict[str, Any], total_s: float) -> None:
         print(f"Plan: titles={plan['title_variants']} where={plan['location']!r} country={plan['country_code']}")
     for note in state.get("run_notes", []):
         print(f"Note: {note}")
+    for entry in state.get("fetch_log", []):
+        calls = ", ".join(f"{c['what']} x{c['pages']}" for c in entry["model_calls"]) or "none"
+        print(f"Fetch attempt {entry['attempt']}: model searched [{calls}]; "
+              f"by code {entry['fetched_by_code'] or 'none'}; available {entry['available']}")
     for posting in state.get("postings", [])[:5]:
         print(f"  - {posting['title']} | {posting['company']} | {posting['location']} | {salary_text(posting)}")
     for error in [*state.get("fetch_errors", []), *state.get("errors", [])]:
@@ -103,6 +108,8 @@ def main(argv: list[str] | None = None) -> int:
         print('Please give a hiring request, e.g.: python cli.py "Data Analyst, Bangalore"')
         return 2
     setup_logging(get_settings().log_level)
+    if hasattr(sys.stdout, "reconfigure"):  # notes contain "→"; don't crash on a cp1252 pipe
+        sys.stdout.reconfigure(errors="replace")
     try:
         return asyncio.run(run(args.request, args.country, args.currency))
     except ServiceError as exc:

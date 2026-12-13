@@ -31,7 +31,10 @@ PROGRESS_LABELS: dict[str, str] = {
     "assess_clarity": "Clarity checked",
     "clarify": "Answers recorded",
     "plan_search": "Search planned",
-    "fetch": "Postings fetched",
+    "fetch_agent": "Choosing searches",
+    "tools": "Postings fetched",
+    "collect_postings": "Postings merged",
+    "broaden": "Search broadened",
 }
 
 
@@ -213,10 +216,13 @@ class ScoutService:
         return RunEvent(type=event_type, run_id=run_id, data=to_jsonable_python(data, fallback=str))
 
     def _progress(self, run_id: str, node: str, update: dict[str, Any] | None) -> RunEvent:
-        timings = (update or {}).get("timings") or [{}]
+        update = update or {}
+        timings = update.get("timings") or [{}]
+        notes = update.get("run_notes") or []
         return self._event(
             run_id, "progress",
             node=node, label=PROGRESS_LABELS.get(node, node), ms=timings[-1].get("ms"),
+            detail=notes[0] if notes else None,  # e.g. "Attempt 1: 186 fetched → 151 unique → 140 kept"
         )
 
 
@@ -232,7 +238,8 @@ def run_summary(values: dict[str, Any]) -> dict[str, Any]:
             "role": request.role if request else None,
             "location": request.location if request else None,
             "plan": plan,
-            "postings": len(values.get("postings", [])),
+            "postings": len(values.get("postings", [])),   # kept postings (deduped, title-filtered)
+            "fetch_attempts": values.get("fetch_attempt", 0),
             "clarify_rounds": values.get("clarify_rounds", 0),
             "assumptions": values.get("assumptions", []),
             "errors": [*values.get("fetch_errors", []), *values.get("errors", [])],

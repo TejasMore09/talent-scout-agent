@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     min_postings: int = 20          # below this, the graph broadens the search
     max_fetch_retries: int = 2      # broaden at most twice (assessment rule)
     max_pages_per_fetch: int = 6    # Adzuna pages per fetch attempt (50 postings each)
+    max_tool_rounds: int = 3        # tool-calling rounds the fetch agent gets per attempt
     batch_size: int = 50            # postings per LLM skill-analysis batch
 
     log_level: str = "INFO"

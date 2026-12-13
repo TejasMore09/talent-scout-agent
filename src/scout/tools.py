@@ -13,12 +13,14 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from datetime import date
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 from langchain_core.tools import tool
+from langgraph.prebuilt import InjectedState
 
 from scout.config import get_settings
+from scout.state import SearchPlan
 
 logger = logging.getLogger("scout.tools")
 
@@ -105,17 +107,19 @@ async def search_jobs_impl(
 ) -> dict[str, Any]:
     """Fetch `pages` result pages concurrently and merge them. Never raises.
 
-    Returns {"ok", "total_available", "postings", "pages_fetched", "errors"}.
+    Returns {"ok", "total_available", "postings", "pages_fetched", "errors", "query"}.
+    "query" echoes what was searched, so code can tell which titles were covered.
     """
     settings = get_settings()
     country = country.lower().strip()
+    pages = max(1, min(pages, settings.max_pages_per_fetch))
+    query = {"what": what, "where": where, "country": country, "max_days_old": max_days_old, "pages": pages}
     if country not in settings.adzuna_countries:
         supported = ", ".join(settings.adzuna_countries)
-        return _failure(f"Adzuna does not cover country '{country}'. Supported: {supported}")
+        return {**_failure(f"Adzuna does not cover country '{country}'. Supported: {supported}"), "query": query}
     if not settings.adzuna_app_id or settings.adzuna_app_key is None:
-        return _failure("ADZUNA_APP_ID / ADZUNA_APP_KEY are not set")
+        return {**_failure("ADZUNA_APP_ID / ADZUNA_APP_KEY are not set"), "query": query}
 
-    pages = max(1, min(pages, settings.max_pages_per_fetch))
     params = {
         "app_id": settings.adzuna_app_id,
         "app_key": settings.adzuna_app_key.get_secret_value(),
@@ -142,7 +146,7 @@ async def search_jobs_impl(
         async with httpx.AsyncClient() as http:
             results = await asyncio.gather(*(one_page(http, p) for p in range(1, pages + 1)))
 
-    return _merge_pages(results)
+    return {**_merge_pages(results), "query": query}
 
 
 def _merge_pages(results: list[dict[str, Any]]) -> dict[str, Any]:
@@ -173,18 +177,35 @@ def _failure(message: str) -> dict[str, Any]:
     return {"ok": False, "total_available": 0, "postings": [], "pages_fetched": 0, "errors": [message]}
 
 
-@tool
-async def search_jobs(what: str, where: str, country: str, max_days_old: int = 30, pages: int = 1) -> dict[str, Any]:
-    """Search real job postings on Adzuna.
+def summarise_result(result: dict[str, Any]) -> str:
+    """The one line the model sees for a search (the postings themselves travel as the artifact)."""
+    query = result["query"]
+    where = query["where"] or "anywhere"
+    line = (
+        f"'{query['what']}' in {where} ({query['country']}): {len(result['postings'])} postings "
+        f"from {result['pages_fetched']} page(s); {result['total_available']} available on Adzuna"
+    )
+    if result["errors"]:
+        line += f". Errors: {'; '.join(result['errors'])}"
+    return line
+
+
+@tool(response_format="content_and_artifact")
+async def search_jobs(
+    what: str,
+    plan: Annotated[SearchPlan, InjectedState("plan")],
+    pages: int = 1,
+) -> tuple[str, dict[str, Any]]:
+    """Search real job postings on Adzuna for one job title.
 
     Args:
-        what: job title or keywords, e.g. "data analyst".
-        where: city or region, e.g. "Bangalore".
-        country: two-letter lowercase Adzuna country code, e.g. "in", "us", "gb".
-        max_days_old: only postings from the last N days.
-        pages: result pages to fetch (50 postings each), fetched concurrently.
+        what: one job title, e.g. "Data Analyst".
+        pages: result pages to fetch (50 postings each, fetched concurrently). Capped by the server.
 
-    Returns a dict with "postings" (id, title, company, location, created, description,
-    salary_min, salary_max, salary_is_predicted, url), "total_available" and "errors".
+    Location, country and date range come from the search plan, not from you.
+    Returns a one-line summary with how many postings were fetched and how many are available.
     """
-    return await search_jobs_impl(what, where, country, max_days_old, pages)
+    # `plan` is injected by ToolNode from the graph state and hidden from the model's tool schema,
+    # so the model can choose titles and pages but cannot change where or how far back we search.
+    result = await search_jobs_impl(what, plan.location, plan.country_code, plan.max_days_old, pages)
+    return summarise_result(result), result
