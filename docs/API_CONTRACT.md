@@ -81,7 +81,10 @@ Progress `node` values, in the usual order (`label` is the human-readable text):
 | `collect_postings` | Postings merged (dedupe, title filter, pay counts) | 2 |
 | `broaden` | Search broadened (only when too few postings were kept; at most twice) | 2 |
 | `compute_stats` | Market numbers computed (demand, pay, confidence, outlook; no LLM) | 3 |
-| `analyse_batch` (×N), `merge_analysis`, `write_brief`, `render` | … | 4 |
+| `analyse_batch` (×N, in parallel) | Batch analysed; `detail`: "Batch 2/4: 21 postings → 17 relevant, 0 overseas (7.6 s)" | 4 |
+| `merge_analysis` | Analysis merged; `detail`: "Relevance: 82 analysed → 59 relevant. Excluded 0 overseas postings and 23 not relevant to the role." | 4 |
+| `write_brief` | Brief written (LLM words, code numbers, validated) | 4 |
+| `render` | Brief rendered (Markdown); then the `brief` event | 4 |
 
 New nodes appear as the graph grows. The client must render any unknown `node` using its `label`.
 
@@ -133,14 +136,28 @@ Response `200`:
   "postings": [ "Posting", "…" ],
   "fetch_log": [ "FetchAttempt", "…" ],
   "stats": "Stats | null",
-  "skills": [ "SkillCount", "…" ],
+  "posting_analysis": [ "PostingAnalysis", "…" ],
+  "relevant_ids": [ "5969568911", "…" ],
+  "batch_results": [ { "index": 1, "count": 4, "size": 21, "ms": 7408, "analysed_by_llm": 21, "postings": [ "PostingAnalysis" ] } ],
   "brief": "MarketBrief | null",
+  "brief_markdown": "# Talent market brief: … | null",
   "run_notes": [ "Search plan: Software Engineer, … in Austin, TX (us), last 30 days" ],
   "errors": [ "fetch: Adzuna HTTP 503 on page 2 after 3 attempts" ],
   "timings": [ { "node": "intake", "ms": 3261 }, { "node": "tools", "ms": 2168 } ]
 }
 ```
-`postings` holds only the postings kept after dedupe and the title filter. `errors` merges fetch errors and step errors. Errors: `404 run_not_found`.
+`postings` holds only the postings kept after dedupe and the title filter. `posting_analysis` has one entry per kept posting (the LLM's reading; `source: "code"` where the LLM gave no answer). `relevant_ids` are the postings every stat is computed on: relevant AND not overseas (`null` until the batches have run). `errors` merges fetch errors and step errors. Errors: `404 run_not_found`.
+
+```ts
+interface PostingAnalysis {
+  id: string;
+  relevant: boolean;          // the requested role, or one of the titles searched (incl. broadened ones)
+  overseas: boolean;          // the job is outside the requested country: excluded from every stat
+  seniority_level: "intern" | "junior" | "mid" | "senior" | "unknown";
+  skills: string[];           // canonical names after the alias merge, each once
+  source: "llm" | "code";
+}
+```
 
 `plan.seniority` / `plan.work_mode` record what the user asked for; they are never used as search terms (the search uses base titles), and an assumption says so.
 
@@ -231,18 +248,38 @@ interface Stats {
     limited_data: boolean;                         // < 10 postings or country fallback: guard applied
     basis: string;                                 // e.g. "Only 7 postings even after broadening; rating based on limited data"
   };
+  excluded_overseas: number;                       // jobs outside the country (Phase 4), not in any stat
+  excluded_not_relevant: number;                   // another job (Phase 4), not in any stat
+  skills: SkillCount[];                            // top 10, each skill counted once per posting
+  postings_with_skills: number;                    // postings with at least one skill read
+  seniority: {                                     // only when the user asked for a seniority
+    requested: string; level: "intern" | "junior" | "mid" | "senior" | "unknown";
+    counts: Record<"intern" | "junior" | "mid" | "senior" | "unknown", number>;
+    matched: number; share_requested: number;      // 0..1 of relevant postings
+  } | null;
+  recommendation: {                                // computed in code; the brief copies it
+    job_title: string | null; job_title_count: number;
+    salary_band: string | null;                    // e.g. "INR 14.5–19.5 lakh per year (low confidence: 5 postings)"
+    salary_low: number | null; salary_high: number | null;   // the rounded band edges
+    lead_skills: string[];                         // top 3-5 skills seen in 2+ postings
+  } | null;
   evidence: Record<string, string[]>;              // number path -> posting ids, e.g. "pay.median", "recency.le_7d",
-                                                   // "top_employers.0.count", "pay.distribution.2.count"
+                                                   // "top_employers.0.count", "pay.distribution.2.count",
+                                                   // "skills.0.count", "seniority.share_requested", "excluded_overseas"
 }
-// Provisional until Phase 4.
-interface SkillCount { skill: string; count: number; share: number }   // count = postings mentioning it
+interface SkillCount { skill: string; count: number; share: number; posting_ids: string[] }   // share of relevant postings
 
 type Confidence = "High" | "Medium" | "Low";
 
 interface MarketBrief {
   role: string; location: string;
   summary: string;                                   // 2–3 sentences
-  insights: { finding: string; confidence: Confidence; postings_behind: number }[];
+  insights: {
+    finding: string;
+    evidence_keys: string[];       // Stats.evidence paths, e.g. ["pay.median"]: link the insight to its postings
+    confidence: Confidence;        // lowest of its facts' levels (each capped by its own posting count)
+    postings_behind: number;       // union of the evidence ids of its keys
+  }[];
   recommendations: { job_title: string; salary_band: string; lead_skills: string[] };
   hiring_outlook: { rating: "Favourable" | "Competitive" | "Hard to fill"; reason: string };
   run_notes: {
@@ -253,6 +290,11 @@ interface MarketBrief {
 }
 ```
 Every number in `MarketBrief` and `Stats` is computed in code from the postings; the LLM only writes the wording. `Stats.evidence` names the postings behind each number, so the Evidence tab can filter to them and the brief's number validator can trace them. Every number except `postings_fetched` (traced via `fetch_log`) has an entry when it is non-zero.
+
+Brief rules (Phase 4): the LLM writes only `summary`, each insight's `finding` + `evidence_keys`, and `hiring_outlook.reason`. Code sets everything else. A number validator checks every number in the summary, findings and reason against `Stats`; a failing sentence is regenerated once with the exact facts, else dropped and listed in `run_notes.errors` ("validator: dropped …"). With `outlook.limited_data`, the reason is `outlook.basis` verbatim. When the user asked for a seniority, the last insight is code-written: "Only 7% of relevant postings (7 of 97) target junior-level candidates ('fresher' requested)", key `seniority.share_requested`. If the LLM gives no brief, a plain template brief is built from the same facts and an error says so.
+
+### Brief download (service ready; HTTP route in Phase 6)
+`service.export_brief(run_id)` returns `{ document, markdown }`: `document` is brief.json (`{ "brief": MarketBrief, "stats": Stats }`) and `markdown` is brief.md (summary, outlook + basis, insights with confidence and posting counts, recommendations, key numbers, top skills, top employers, an evidence sample of 5 links, run notes). Planned routes: `GET /runs/{run_id}/brief.json` and `GET /runs/{run_id}/brief.md`; `409 brief_not_ready` until the run has a brief.
 
 ## Errors
 
@@ -266,6 +308,7 @@ Every non-2xx response has this shape:
 | `validation_error` | 422 | The request body doesn't match the schema |
 | `invalid_run_state` | 409 (422 for an empty request) | The action isn't allowed in the run's current status |
 | `run_not_found` | 404 | Unknown `run_id` |
+| `brief_not_ready` | 409 | The run has no brief yet (still running, paused or failed) |
 | `internal_error` | 500 | Unexpected server error (logged) |
 
 Inside an SSE stream, failures arrive as an `error` event (`code`: `run_failed` or `invalid_run_state`), never as a broken connection.
@@ -279,52 +322,199 @@ Generated with `MarketBrief.model_json_schema()` (`src/scout/state.py`). Regener
   "$defs": {
     "Insight": {
       "properties": {
-        "finding": { "description": "One specific finding, using only numbers from the provided stats.", "title": "Finding", "type": "string" },
-        "confidence": { "description": "Set in code from the evidence count.", "enum": ["High", "Medium", "Low"], "title": "Confidence", "type": "string" },
-        "postings_behind": { "description": "How many postings support this finding.", "minimum": 0, "title": "Postings Behind", "type": "integer" }
+        "finding": {
+          "description": "One specific finding in one sentence, using only numbers from the facts, written exactly as they appear there.",
+          "title": "Finding",
+          "type": "string"
+        },
+        "evidence_keys": {
+          "description": "The [keys] of the facts this finding uses, e.g. ['pay.median']. At least one.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Evidence Keys",
+          "type": "array"
+        },
+        "confidence": {
+          "default": "Low",
+          "description": "Set in code; leave the default.",
+          "enum": [
+            "High",
+            "Medium",
+            "Low"
+          ],
+          "title": "Confidence",
+          "type": "string"
+        },
+        "postings_behind": {
+          "default": 0,
+          "description": "Set in code; leave the default.",
+          "minimum": 0,
+          "title": "Postings Behind",
+          "type": "integer"
+        }
       },
-      "required": ["finding", "confidence", "postings_behind"], "title": "Insight", "type": "object"
+      "required": [
+        "finding"
+      ],
+      "title": "Insight",
+      "type": "object"
     },
     "Outlook": {
       "properties": {
-        "rating": { "enum": ["Favourable", "Competitive", "Hard to fill"], "title": "Rating", "type": "string" },
-        "reason": { "description": "One line explaining the rating.", "title": "Reason", "type": "string" }
+        "rating": {
+          "description": "Copy the rating given.",
+          "enum": [
+            "Favourable",
+            "Competitive",
+            "Hard to fill"
+          ],
+          "title": "Rating",
+          "type": "string"
+        },
+        "reason": {
+          "description": "One line explaining the rating from its basis, with its numbers.",
+          "title": "Reason",
+          "type": "string"
+        }
       },
-      "required": ["rating", "reason"], "title": "Outlook", "type": "object"
+      "required": [
+        "rating",
+        "reason"
+      ],
+      "title": "Outlook",
+      "type": "object"
     },
     "Recommendations": {
       "properties": {
-        "job_title": { "description": "Suggested title for the job ad.", "title": "Job Title", "type": "string" },
-        "salary_band": { "description": "Suggested band, from the computed P25-P75 range.", "title": "Salary Band", "type": "string" },
-        "lead_skills": { "description": "Top skills to lead the job description with.", "items": { "type": "string" }, "title": "Lead Skills", "type": "array" }
+        "job_title": {
+          "description": "Copy the job title given.",
+          "title": "Job Title",
+          "type": "string"
+        },
+        "salary_band": {
+          "description": "Copy the salary band given.",
+          "title": "Salary Band",
+          "type": "string"
+        },
+        "lead_skills": {
+          "description": "Copy the lead skills given.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Lead Skills",
+          "type": "array"
+        }
       },
-      "required": ["job_title", "salary_band", "lead_skills"], "title": "Recommendations", "type": "object"
+      "required": [
+        "job_title",
+        "salary_band",
+        "lead_skills"
+      ],
+      "title": "Recommendations",
+      "type": "object"
     },
     "RunNotes": {
       "properties": {
-        "questions_asked": { "items": { "type": "string" }, "title": "Questions Asked", "type": "array" },
-        "answers_given": { "items": { "type": "string" }, "title": "Answers Given", "type": "array" },
-        "postings_fetched": { "title": "Postings Fetched", "type": "integer" },
-        "postings_relevant": { "title": "Postings Relevant", "type": "integer" },
-        "fetch_attempts": { "title": "Fetch Attempts", "type": "integer" },
-        "assumptions": { "items": { "type": "string" }, "title": "Assumptions", "type": "array" },
-        "errors": { "items": { "type": "string" }, "title": "Errors", "type": "array" },
-        "timings_ms": { "additionalProperties": { "type": "integer" }, "title": "Timings Ms", "type": "object" }
+        "questions_asked": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Questions Asked",
+          "type": "array"
+        },
+        "answers_given": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Answers Given",
+          "type": "array"
+        },
+        "postings_fetched": {
+          "default": 0,
+          "title": "Postings Fetched",
+          "type": "integer"
+        },
+        "postings_relevant": {
+          "default": 0,
+          "title": "Postings Relevant",
+          "type": "integer"
+        },
+        "fetch_attempts": {
+          "default": 0,
+          "title": "Fetch Attempts",
+          "type": "integer"
+        },
+        "assumptions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Assumptions",
+          "type": "array"
+        },
+        "errors": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Errors",
+          "type": "array"
+        },
+        "timings_ms": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Timings Ms",
+          "type": "object"
+        }
       },
-      "required": ["questions_asked", "answers_given", "postings_fetched", "postings_relevant", "fetch_attempts", "assumptions", "errors", "timings_ms"],
-      "title": "RunNotes", "type": "object"
+      "title": "RunNotes",
+      "type": "object"
     }
   },
   "properties": {
-    "role": { "title": "Role", "type": "string" },
-    "location": { "title": "Location", "type": "string" },
-    "summary": { "description": "2-3 sentences on the market for this role and location.", "title": "Summary", "type": "string" },
-    "insights": { "items": { "$ref": "#/$defs/Insight" }, "title": "Insights", "type": "array" },
-    "recommendations": { "$ref": "#/$defs/Recommendations" },
-    "hiring_outlook": { "$ref": "#/$defs/Outlook" },
-    "run_notes": { "$ref": "#/$defs/RunNotes" }
+    "role": {
+      "default": "",
+      "description": "Filled in code; leave empty.",
+      "title": "Role",
+      "type": "string"
+    },
+    "location": {
+      "default": "",
+      "description": "Filled in code; leave empty.",
+      "title": "Location",
+      "type": "string"
+    },
+    "summary": {
+      "description": "2-3 sentences on the market for this role and location, using only numbers from the facts.",
+      "title": "Summary",
+      "type": "string"
+    },
+    "insights": {
+      "description": "3-5 insights, each citing the fact keys it uses.",
+      "items": {
+        "$ref": "#/$defs/Insight"
+      },
+      "title": "Insights",
+      "type": "array"
+    },
+    "recommendations": {
+      "$ref": "#/$defs/Recommendations"
+    },
+    "hiring_outlook": {
+      "$ref": "#/$defs/Outlook"
+    },
+    "run_notes": {
+      "$ref": "#/$defs/RunNotes",
+      "description": "Filled in code; leave empty."
+    }
   },
-  "required": ["role", "location", "summary", "insights", "recommendations", "hiring_outlook", "run_notes"],
-  "title": "MarketBrief", "type": "object"
+  "required": [
+    "summary",
+    "insights",
+    "recommendations",
+    "hiring_outlook"
+  ],
+  "title": "MarketBrief",
+  "type": "object"
 }
 ```
