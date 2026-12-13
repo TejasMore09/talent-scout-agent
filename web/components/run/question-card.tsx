@@ -1,0 +1,77 @@
+"use client";
+
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Loader2, MessageCircleQuestion } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+
+interface QuestionCardProps {
+  questions: string[];
+  round: 1 | 2 | null;
+  submitting: boolean;
+  onSubmit: (answers: string[]) => void;
+}
+
+/** The clarifying pause: one labelled input per question; submitting resumes the run. */
+export function QuestionCard({ questions, round, submitting, onSubmit }: QuestionCardProps) {
+  const [answers, setAnswers] = useState<string[]>(() => questions.map(() => ""));
+  const firstInput = useRef<HTMLInputElement>(null);
+
+  // Move focus to the first answer so keyboard and screen-reader users land on the question.
+  useEffect(() => {
+    firstInput.current?.focus();
+  }, []);
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault();
+    onSubmit(answers.map((answer) => answer.trim()));
+  };
+
+  return (
+    <Card className="border-warning/40 ring-4 ring-warning-soft">
+      <form onSubmit={handleSubmit} aria-describedby="question-card-help">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <MessageCircleQuestion className="size-5 text-warning" aria-hidden="true" />
+            The agent needs a little more detail
+          </CardTitle>
+          <CardDescription id="question-card-help">
+            {round === 2 ? "Last round of questions. " : ""}
+            Answer what you can. A blank answer lets the agent {round === 2 ? "state an assumption" : "ask once more or assume"}.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {questions.map((question, index) => (
+            <div key={question} className="space-y-1.5">
+              <Label htmlFor={`answer-${index}`} className="leading-snug">
+                <span className="mr-1 text-muted-foreground">
+                  {index + 1}/{questions.length}
+                </span>
+                {question}
+              </Label>
+              <Input
+                id={`answer-${index}`}
+                ref={index === 0 ? firstInput : undefined}
+                value={answers[index]}
+                disabled={submitting}
+                autoComplete="off"
+                onChange={(event) =>
+                  setAnswers((current) => current.map((value, i) => (i === index ? event.target.value : value)))
+                }
+              />
+            </div>
+          ))}
+        </CardContent>
+        <CardFooter className="mt-4 justify-end">
+          <Button type="submit" disabled={submitting}>
+            {submitting && <Loader2 className="animate-spin" aria-hidden="true" />}
+            {submitting ? "Resuming…" : "Continue run"}
+          </Button>
+        </CardFooter>
+      </form>
+    </Card>
+  );
+}
