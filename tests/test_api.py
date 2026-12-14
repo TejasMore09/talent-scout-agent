@@ -248,6 +248,9 @@ def test_rate_limit_per_client(clear_run: None, monkeypatch: pytest.MonkeyPatch)
             assert blocked.status_code == 429
             assert blocked.json()["error"]["code"] == "rate_limited"
             assert blocked.headers["Retry-After"] == "600"
+            cross_origin = await client.post("/runs", json={"request": "x"}, headers={**proxy, "Origin": WEB})
+            assert cross_origin.status_code == 429
+            assert "retry-after" in cross_origin.headers["access-control-expose-headers"].lower()
 
             spoofed = {"X-Forwarded-For": "1.2.3.4, 198.51.100.9"}    # client-written entries on the left
             assert (await client.post("/runs", json={"request": "x"}, headers=spoofed)).status_code == 429

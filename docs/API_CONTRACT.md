@@ -5,7 +5,7 @@ Python models backing it: `src/scout/service.py` (`RunRecord`, `RunEvent`, `RunD
 
 - Base URL: `NEXT_PUBLIC_API_URL` (local: `http://localhost:8000`)
 - Content type: `application/json` (SSE stream: `text/event-stream`)
-- CORS: only `WEB_ORIGIN` is allowed (local: `http://localhost:3000`); methods GET and POST; headers `Content-Type` and `Last-Event-ID`
+- CORS: only `WEB_ORIGIN` is allowed (local: `http://localhost:3000`); methods GET and POST; headers `Content-Type` and `Last-Event-ID`; `Retry-After` is exposed so the web app can read it on a 429
 - Limits (Phase 6): request bodies ≤ 16 KB (`413 payload_too_large`); `request` ≤ 500 characters; at most 3 answers, each cut to 300 characters; 10 new runs per client IP per 10 minutes (`429 rate_limited`, see Errors)
 - Persistence: with `DATABASE_URL`, runs, their events, briefs and LangGraph checkpoints live in Postgres and survive a restart (a paused run can be resumed after one). Without it, everything is in memory.
 - Times: ISO 8601 UTC strings, e.g. `"2026-12-14T09:30:12.481Z"`

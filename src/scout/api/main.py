@@ -91,7 +91,9 @@ def create_app(backend: BackendFactory = default_backend) -> FastAPI:
 
     # Order: the last added runs first. Access log outermost, then the size limit, then CORS.
     app.add_middleware(CORSMiddleware, allow_origins=[settings.web_origin], allow_methods=["GET", "POST"],
-                       allow_headers=["Content-Type", "Last-Event-ID"], max_age=600)
+                       allow_headers=["Content-Type", "Last-Event-ID"],
+                       expose_headers=["Retry-After"],  # lets the web app read the 429 wait time
+                       max_age=600)
     app.add_middleware(BodySizeLimit, max_bytes=settings.max_body_bytes)
     app.add_middleware(AccessLog)
 
