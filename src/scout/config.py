@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     llm_model: str = "gemini-flash-latest"
     llm_fallback_model: str | None = None
     max_llm_concurrency: int = 4    # cap on parallel LLM calls (Send batches)
+    fetch_agent_timeout_seconds: float = 10.0  # the fetch model's turn; on timeout code searches the planned titles
     # Thinking level for the high-volume calls (batch analysis, brief, sentence fixes). "low" cuts the
     # brief's thinking tokens; gemini-3.8-flash rejects "minimal". "none" = the model's default.
     llm_fast_thinking_level: str = "low"
@@ -77,8 +78,13 @@ class Settings(BaseSettings):
     adzuna_cache_dir: str | None = None
 
     # Persistence and API
-    database_url: SecretStr | None = None           # Neon Postgres; needed from Phase 6 (API)
+    database_url: SecretStr | None = None           # Neon Postgres; unset = in-memory (tests, local runs)
     web_origin: str = "http://localhost:3000"       # the only origin CORS allows
+    rate_limit_runs: int = 10                       # new runs allowed per client ...
+    rate_limit_window_seconds: int = 600            # ... per this window (10 minutes)
+    trusted_proxy_hops: int = 1                     # proxies in front of the API that append X-Forwarded-For
+    max_body_bytes: int = 16_384                    # larger request bodies get 413
+    sse_ping_seconds: float = 15.0                  # SSE heartbeat comment interval
 
     # Agent behaviour
     min_postings: int = 20          # below this, the graph broadens the search

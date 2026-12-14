@@ -61,6 +61,7 @@ class RunRecord(BaseModel):
     questions: list[str] = Field(default_factory=list)  # open questions while awaiting_input
     pending_answers: list[str] | None = None             # answers waiting to be fed to the graph
     error: str | None = None
+    client_key: str | None = None                        # hashed client IP, for the rate limit (never shown)
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 
@@ -111,17 +112,47 @@ class BriefExport(BaseModel):
     markdown: str                    # brief.md
 
 
+class RunResult(BaseModel):
+    """What a completed run leaves behind for history and downloads (kept apart from the checkpoint)."""
+
+    summary: dict[str, Any]          # run_summary at completion
+    document: dict[str, Any]         # brief.json
+    markdown: str                    # brief.md
+
+
+class StoredEvent(BaseModel):
+    """A stream event as persisted: `seq` is its SSE id; `segment` counts the run's executions
+    (1 = up to the first pause, 2 = after the first resume, ...)."""
+
+    seq: int
+    segment: int
+    event: RunEvent
+
+
+StoredEvents = list[StoredEvent]  # named here: inside the store classes, `list` is the method's name
+
+
 class RunStore(Protocol):
-    """Where RunRecords live. In memory for now; Postgres in Phase 6."""
+    """Where runs live outside the graph: records, their stream events and their results.
+    In memory for the CLI and tests (InMemoryRunStore); Postgres in the API (api/db.py)."""
 
     async def save(self, record: RunRecord) -> None: ...
     async def get(self, run_id: str) -> RunRecord | None: ...
     async def list(self, limit: int = 50) -> list[RunRecord]: ...
+    async def count_recent(self, client_key: str, since: datetime) -> int: ...
+    async def add_event(self, run_id: str, segment: int, event: RunEvent) -> int: ...
+    async def events_after(self, run_id: str, after_seq: int = 0, segment: int | None = None
+                           ) -> StoredEvents: ...
+    async def last_segment(self, run_id: str) -> int: ...
+    async def save_result(self, run_id: str, result: RunResult) -> None: ...
+    async def get_result(self, run_id: str) -> RunResult | None: ...
 
 
 class InMemoryRunStore:
     def __init__(self) -> None:
         self._records: dict[str, RunRecord] = {}
+        self._events: dict[str, list[StoredEvent]] = {}
+        self._results: dict[str, RunResult] = {}
 
     async def save(self, record: RunRecord) -> None:
         self._records[record.run_id] = record
@@ -133,6 +164,30 @@ class InMemoryRunStore:
         records = sorted(self._records.values(), key=lambda r: r.created_at, reverse=True)
         return records[:limit]
 
+    async def count_recent(self, client_key: str, since: datetime) -> int:
+        return sum(1 for r in self._records.values() if r.client_key == client_key and r.created_at >= since)
+
+    async def add_event(self, run_id: str, segment: int, event: RunEvent) -> int:
+        events = self._events.setdefault(run_id, [])
+        seq = len(events) + 1
+        events.append(StoredEvent(seq=seq, segment=segment, event=event))
+        return seq
+
+    async def events_after(self, run_id: str, after_seq: int = 0, segment: int | None = None
+                           ) -> StoredEvents:
+        return [e for e in self._events.get(run_id, [])
+                if e.seq > after_seq and (segment is None or e.segment == segment)]
+
+    async def last_segment(self, run_id: str) -> int:
+        events = self._events.get(run_id, [])
+        return events[-1].segment if events else 0
+
+    async def save_result(self, run_id: str, result: RunResult) -> None:
+        self._results[run_id] = result
+
+    async def get_result(self, run_id: str) -> RunResult | None:
+        return self._results.get(run_id)
+
 
 class ScoutService:
     def __init__(self, graph: CompiledStateGraph, store: RunStore) -> None:
@@ -141,7 +196,8 @@ class ScoutService:
 
     # --- commands -----------------------------------------------------------------
 
-    async def start_run(self, request_text: str, country: str | None = None, currency: str | None = None) -> RunRecord:
+    async def start_run(self, request_text: str, country: str | None = None, currency: str | None = None,
+                        client_key: str | None = None) -> RunRecord:
         """Register a new run. Nothing executes until stream_run is called."""
         text = request_text.strip()
         if not text:
@@ -151,6 +207,7 @@ class ScoutService:
             request_text=text,
             country=country.lower().strip() if country else None,
             currency=currency.upper().strip() if currency else None,
+            client_key=client_key,
         )
         await self._store.save(record)
         return record
@@ -174,8 +231,12 @@ class ScoutService:
         return await self._store.list(limit)
 
     async def export_brief(self, run_id: str) -> BriefExport:
-        """The finished brief as brief.json (brief + stats) and brief.md."""
+        """The finished brief as brief.json (brief + stats) and brief.md: from the stored result,
+        else from the checkpoint."""
         await self._require(run_id)
+        stored = await self._store.get_result(run_id)
+        if stored is not None:
+            return BriefExport(document=stored.document, markdown=stored.markdown)
         values = (await self._graph.aget_state(self._config(run_id))).values
         if values.get("brief") is None:
             raise BriefNotReady(f"Run {run_id} has no brief yet.")
@@ -210,10 +271,15 @@ class ScoutService:
             return
 
         values = (await self._graph.aget_state(config)).values
+        summary = run_summary(values)
+        if values.get("brief") is not None:
+            await self._store.save_result(run_id, RunResult(
+                summary=summary, document=brief_document(values["brief"], values.get("stats")),
+                markdown=values.get("brief_markdown") or ""))
         await self._update(record, status="completed")
         if values.get("brief") is not None:
             yield self._event(run_id, "brief", brief=to_jsonable_python(values["brief"]))
-        yield self._event(run_id, "done", summary=run_summary(values))
+        yield self._event(run_id, "done", summary=summary)
 
     # --- helpers ------------------------------------------------------------------
 
