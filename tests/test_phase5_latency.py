@@ -115,3 +115,20 @@ def test_fast_flag_sets_the_configured_thinking_level(monkeypatch: pytest.Monkey
     monkeypatch.setenv("LLM_FAST_THINKING_LEVEL", "none")
     llm.get_settings.cache_clear()
     assert llm.get_llm(fast=True).reasoning_effort is None
+
+
+def test_slow_fetch_model_times_out_and_code_searches_every_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = make_service(monkeypatch, [CLEAR])
+    monkeypatch.setenv("FETCH_AGENT_TIMEOUT_SECONDS", "0.05")
+    llm.get_settings.cache_clear()
+
+    async def slow_tool_call(*_: Any, **__: Any) -> AIMessage:
+        await asyncio.sleep(1)
+        return AIMessage(content="done")
+
+    monkeypatch.setattr(llm, "tool_call", slow_tool_call)
+    _, state = asyncio.run(run_to_end(service, "Data Analyst, Bangalore"))
+    assert state["brief"] is not None
+    assert any("the model took over 0.05 s; code searched the planned titles" in e for e in state["errors"])
+    planned = state["plan"]["title_variants"]
+    assert state["fetch_log"][0]["fetched_by_code"] == planned            # every planned title still searched
