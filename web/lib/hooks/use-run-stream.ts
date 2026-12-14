@@ -10,6 +10,7 @@ import { getClient } from "@/lib/api/client";
 import type {
   MarketBrief,
   NodeTiming,
+  PlanForReview,
   RunEvent,
   RunRecord,
   RunSummary,
@@ -19,7 +20,7 @@ import { nodeLabel } from "@/lib/graph-nodes";
 
 /**
  * streaming       the graph is running and events are arriving
- * awaiting_input  paused on clarifying questions; resume, then reconnect
+ * awaiting_input  paused on clarifying questions or on the search plan; resume, then reconnect
  * done            the run completed
  * failed          the run failed (an error event, or GET /runs/{id} says so)
  * disconnected    the connection is lost (reconnects failed); the user can retry
@@ -42,8 +43,9 @@ export interface RunStreamState {
   executionStart: number;
   /** The browser's current reconnect attempt (1-3), or 0 when connected. */
   reconnectAttempt: number;
-  questions: string[];
+  questions: string[]; // open clarifying questions (a clarifying pause)
   round: 1 | 2 | null;
+  plan: PlanForReview | null; // the search plan to approve or edit (a plan review pause)
   brief: MarketBrief | null;
   summary: RunSummary | null;
   error: StreamErrorData | null;
@@ -71,6 +73,7 @@ function reducer(state: RunStreamState, action: Action): RunStreamState {
         executionStart,
         reconnectAttempt: 0,
         questions: [],
+        plan: null,
         error: null,
       };
     }
@@ -93,7 +96,7 @@ function applyRunState(state: RunStreamState, run: RunRecord): RunStreamState {
     case "completed":
       return { ...state, phase: "done" };
     case "awaiting_input":
-      return { ...state, phase: "awaiting_input", questions: run.questions };
+      return { ...state, phase: "awaiting_input", questions: run.questions, plan: run.pending_plan ?? null };
     case "failed":
       return {
         ...state,
@@ -113,8 +116,12 @@ function applyEvent(state: RunStreamState, event: RunEvent): RunStreamState {
         ...state,
         steps: [...state.steps, { id: state.steps.length, ...event.data }],
       };
-    case "interrupt":
-      return { ...state, phase: "awaiting_input", questions: event.data.questions, round: event.data.round };
+    case "interrupt": {
+      const pause = event.data;
+      if (pause.kind === "plan_review") return { ...state, phase: "awaiting_input", questions: [], plan: pause.plan };
+      // A clarifying pause (a missing kind means questions too).
+      return { ...state, phase: "awaiting_input", questions: pause.questions, round: pause.round, plan: null };
+    }
     case "brief":
       return { ...state, brief: event.data.brief };
     case "done":
@@ -127,6 +134,8 @@ function applyEvent(state: RunStreamState, event: RunEvent): RunStreamState {
 interface Options {
   /** Questions of a run that is already paused: show them instead of opening the stream. */
   pausedQuestions?: string[];
+  /** The plan of a run already paused for plan review: show it instead of opening the stream. */
+  pausedPlan?: PlanForReview | null;
   /**
    * Steps finished before the stream opens (from GET /runs/{id}). For a running run, pass only those
    * before its current execution (stepsBeforeCurrentExecution): the stream replays the rest.
@@ -134,8 +143,8 @@ interface Options {
   pastSteps?: NodeTiming[];
 }
 
-export function useRunStream(runId: string, { pausedQuestions, pastSteps = [] }: Options = {}) {
-  const startPaused = pausedQuestions !== undefined && pausedQuestions.length > 0;
+export function useRunStream(runId: string, { pausedQuestions, pausedPlan, pastSteps = [] }: Options = {}) {
+  const startPaused = Boolean(pausedPlan) || (pausedQuestions !== undefined && pausedQuestions.length > 0);
 
   const [state, dispatch] = useReducer(reducer, {
     phase: startPaused ? "awaiting_input" : "streaming",
@@ -147,8 +156,9 @@ export function useRunStream(runId: string, { pausedQuestions, pastSteps = [] }:
     })),
     executionStart: pastSteps.length,
     reconnectAttempt: 0,
-    questions: startPaused ? pausedQuestions : [],
+    questions: !pausedPlan && pausedQuestions ? pausedQuestions : [],
     round: null,
+    plan: pausedPlan ?? null,
     brief: null,
     summary: null,
     error: null,
@@ -192,7 +202,7 @@ export function useRunStream(runId: string, { pausedQuestions, pastSteps = [] }:
     bumpConnection();
   }, []);
 
-  /** After the answers are accepted: stream the resumed execution of the same run. */
+  /** After the answers or the plan decision are accepted: stream the resumed execution of the same run. */
   const continueAfterAnswers = useCallback(() => open(true), [open]);
   /** After a lost connection: open the stream again from the last event received. */
   const retry = useCallback(() => open(false), [open]);

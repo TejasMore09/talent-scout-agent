@@ -29,6 +29,12 @@ export const GRAPH_NODES: Record<string, GraphNodeInfo> = {
     kind: "llm",
     description: "Chooses title variants, location, country and date window for the job search.",
   },
+  review_plan: {
+    label: "Review plan",
+    kind: "interrupt",
+    description:
+      "Only when you ask for it: pauses with interrupt() so you can approve the search plan or edit its titles and location.",
+  },
   fetch_agent: {
     label: "Fetch agent",
     kind: "llm",
@@ -95,11 +101,13 @@ export function nodeLabel(node: string): string {
 /**
  * The steps a running run finished before its current execution. A stream opened without a cursor
  * (a reloaded page) replays the current execution from its start, so these are the only steps to
- * show beforehand. An execution after a pause starts with `clarify` (the answers being recorded);
- * the first one starts with the run. (A server restart mid-execution also starts a new execution,
- * mid-graph: then the steps between the last `clarify` and the restart aren't shown again.)
+ * show beforehand. An execution after a pause starts with the step that records the decision:
+ * `clarify` (answers) or `review_plan` (the plan approved or edited); the first one starts with the
+ * run. (A server restart mid-execution also starts a new execution, mid-graph: then the steps
+ * between the last pause and the restart aren't shown again.)
  */
 export function stepsBeforeCurrentExecution<T extends { node: string }>(timings: readonly T[]): T[] {
-  const lastClarify = timings.map((timing) => timing.node).lastIndexOf("clarify");
-  return lastClarify === -1 ? [] : timings.slice(0, lastClarify);
+  const nodes = timings.map((timing) => timing.node);
+  const lastResume = Math.max(nodes.lastIndexOf("clarify"), nodes.lastIndexOf("review_plan"));
+  return lastResume === -1 ? [] : timings.slice(0, lastResume);
 }

@@ -203,12 +203,19 @@ export function RunDetailView({ runId }: { runId: string }) {
       {(run.status === "pending" || run.status === "running" || run.status === "awaiting_input") && (
         <Card>
           <CardHeader>
-            <CardTitle>{run.status === "awaiting_input" ? "This run is waiting for your answers" : "This run is in progress"}</CardTitle>
+            <CardTitle>
+              {run.status !== "awaiting_input"
+                ? "This run is in progress"
+                : run.pending_plan
+                  ? "This run is waiting for you to review its search plan"
+                  : "This run is waiting for your answers"}
+            </CardTitle>
           </CardHeader>
           <CardContent>
             <RunLivePanel
               runId={run.run_id}
               pausedQuestions={run.status === "awaiting_input" ? run.questions : undefined}
+              pausedPlan={run.status === "awaiting_input" ? run.pending_plan : undefined}
               // A running run's stream replays its current execution: show only the steps before it.
               pastSteps={run.status === "running" ? stepsBeforeCurrentExecution(detail.timings) : detail.timings}
               onDone={reload}

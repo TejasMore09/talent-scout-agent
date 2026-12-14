@@ -17,8 +17,10 @@ export interface RunRecord {
   request_text: string; // what the user typed
   country: string | null; // two-letter Adzuna code, e.g. "in"
   currency: string | null; // ISO currency code, e.g. "INR"
+  review_plan: boolean; // the run pauses for the user to approve or edit the search plan
   status: RunStatus;
   questions: string[]; // open clarifying questions when status is awaiting_input
+  pending_plan: PlanForReview | null; // the plan waiting for review when status is awaiting_input
   error: string | null; // failure message when status is failed
   created_at: string; // ISO 8601 UTC
   updated_at: string; // ISO 8601 UTC
@@ -29,12 +31,28 @@ export interface StartRunRequest {
   request: string;
   country?: string;
   currency?: string;
+  review_plan?: boolean; // pause after planning so the user can approve or edit the search (default false)
 }
 
-/** Body of POST /runs/{id}/resume: one answer per question, in order ("" = no answer). */
-export interface ResumeRunRequest {
-  answers: string[];
+/** The search plan shown at a plan review pause (interrupt `plan`, and RunRecord.pending_plan). */
+export interface PlanForReview {
+  titles: string[]; // job titles to search
+  location: string; // where to search
+  country: string; // two-letter Adzuna code; not editable
+  max_days_old: number; // only postings from the last N days
+  target_postings: number; // how many postings the search aims for
 }
+
+/** The user's decision at a plan review pause. Fields left out of an edit keep the plan's value. */
+export type PlanDecision =
+  | { action: "approve" }
+  | { action: "edit"; titles?: string[]; location?: string };
+
+/**
+ * Body of POST /runs/{id}/resume: `answers` for clarifying questions (one per question, in order,
+ * "" = no answer), or `plan` for a plan review. The wrong one for the pause is 422 invalid_resume.
+ */
+export type ResumeRunRequest = { answers: string[] } | { plan: PlanDecision };
 
 /** Response of GET /runs. */
 export interface RunListResponse {
@@ -339,10 +357,20 @@ export interface ProgressData {
   detail?: string | null; // the step's main run note, shown under the label
 }
 
-export interface InterruptData {
+/** Clarifying pause. Older events have no `kind`: treat a missing kind as "questions". */
+export interface QuestionsInterrupt {
+  kind?: "questions";
   questions: string[]; // 1–3
   round: 1 | 2;
 }
+
+/** Plan review pause (only for runs started with review_plan). */
+export interface PlanReviewInterrupt {
+  kind: "plan_review";
+  plan: PlanForReview;
+}
+
+export type InterruptData = QuestionsInterrupt | PlanReviewInterrupt;
 
 export interface BriefData {
   brief: MarketBrief;
@@ -411,6 +439,7 @@ export interface Health {
 export type ApiErrorCode =
   | "validation_error"
   | "invalid_run_state"
+  | "invalid_resume"
   | "run_not_found"
   | "brief_not_ready"
   | "payload_too_large"

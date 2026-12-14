@@ -5,7 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { getClient } from "@/lib/api/client";
 import { downloadFile } from "@/lib/brief-export";
-import type { RunDetail, RunRecord, StartRunRequest } from "@/lib/api/types";
+import type { ResumeRunRequest, RunDetail, RunRecord, StartRunRequest } from "@/lib/api/types";
 
 export const queryKeys = {
   runs: ["runs"] as const,
@@ -37,11 +37,11 @@ export function useStartRun() {
   });
 }
 
-/** POST /runs/{id}/resume */
+/** POST /runs/{id}/resume, with answers (clarifying pause) or a plan decision (plan review). */
 export function useResumeRun(runId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (answers: string[]) => getClient().resumeRun(runId, { answers }),
+    mutationFn: (body: ResumeRunRequest) => getClient().resumeRun(runId, body),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.runs }),
   });
 }

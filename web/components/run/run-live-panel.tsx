@@ -3,12 +3,13 @@
 import { useEffect, type ReactNode } from "react";
 import { AlertCircle, CheckCircle2, Loader2, RefreshCw, WifiOff } from "lucide-react";
 
+import { PlanCard } from "@/components/run/plan-card";
 import { ProgressTimeline } from "@/components/run/progress-timeline";
 import { QuestionCard } from "@/components/run/question-card";
 import { ErrorState } from "@/components/states";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import type { NodeTiming } from "@/lib/api/types";
+import type { NodeTiming, PlanDecision, PlanForReview } from "@/lib/api/types";
 import { isFieldError } from "@/lib/api/errors";
 import { useRunStream } from "@/lib/hooks/use-run-stream";
 import { useResumeRun } from "@/lib/queries";
@@ -17,6 +18,8 @@ interface RunLivePanelProps {
   runId: string;
   /** Questions of a run that is already paused (opened from history). */
   pausedQuestions?: string[];
+  /** The plan of a run already paused for plan review (opened from history). */
+  pausedPlan?: PlanForReview | null;
   /** Steps the run finished before this page opened. */
   pastSteps?: NodeTiming[];
   /** Called once when the run completes. */
@@ -26,11 +29,19 @@ interface RunLivePanelProps {
 }
 
 /**
- * Owns one run's live view: the progress timeline, the clarifying question card and
- * any stream error. Answering resumes the same run and reopens its stream.
+ * Owns one run's live view: the progress timeline, the clarifying question card or the plan
+ * review card, and any stream error. Answering (or deciding on the plan) resumes the same run
+ * and reopens its stream.
  */
-export function RunLivePanel({ runId, pausedQuestions, pastSteps, onDone, failureActions }: RunLivePanelProps) {
-  const stream = useRunStream(runId, { pausedQuestions, pastSteps });
+export function RunLivePanel({
+  runId,
+  pausedQuestions,
+  pausedPlan,
+  pastSteps,
+  onDone,
+  failureActions,
+}: RunLivePanelProps) {
+  const stream = useRunStream(runId, { pausedQuestions, pausedPlan, pastSteps });
   const resume = useResumeRun(runId);
   const { phase } = stream;
 
@@ -39,7 +50,11 @@ export function RunLivePanel({ runId, pausedQuestions, pastSteps, onDone, failur
   }, [phase, onDone]);
 
   const submitAnswers = (answers: string[]): void => {
-    resume.mutate(answers, { onSuccess: () => stream.continueAfterAnswers() });
+    resume.mutate({ answers }, { onSuccess: () => stream.continueAfterAnswers() });
+  };
+
+  const submitPlan = (decision: PlanDecision): void => {
+    resume.mutate({ plan: decision }, { onSuccess: () => stream.continueAfterAnswers() });
   };
 
   return (
@@ -54,7 +69,18 @@ export function RunLivePanel({ runId, pausedQuestions, pastSteps, onDone, failur
         </p>
       )}
 
-      {phase === "awaiting_input" && (
+      {phase === "awaiting_input" && stream.plan && (
+        <PlanCard
+          // A fresh card for each plan (inputs start from the plan the agent proposed).
+          key={JSON.stringify(stream.plan)}
+          plan={stream.plan}
+          submitting={resume.isPending}
+          onSubmit={submitPlan}
+          error={resume.error}
+        />
+      )}
+
+      {phase === "awaiting_input" && !stream.plan && (
         <QuestionCard
           // A new round of questions gets a fresh card (empty inputs, focus on the first).
           key={stream.questions.join("|")}
@@ -66,9 +92,13 @@ export function RunLivePanel({ runId, pausedQuestions, pastSteps, onDone, failur
         />
       )}
 
-      {/* A rejected answer is shown on its input; anything else here. */}
-      {resume.isError && !isFieldError(resume.error, "answers") && (
-        <ErrorState title="Couldn't send your answers" error={resume.error} onRetry={() => resume.reset()} />
+      {/* A rejected answer or plan edit is shown on its input; anything else here. */}
+      {resume.isError && !isFieldError(resume.error, "answers") && !isFieldError(resume.error, "plan") && (
+        <ErrorState
+          title={stream.plan ? "Couldn't send your plan decision" : "Couldn't send your answers"}
+          error={resume.error}
+          onRetry={() => resume.reset()}
+        />
       )}
 
       {phase === "failed" && stream.error && (

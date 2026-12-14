@@ -6,6 +6,7 @@ import { Loader2, Sparkles } from "lucide-react";
 import { ErrorState } from "@/components/states";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
@@ -17,11 +18,12 @@ import { ADZUNA_COUNTRIES, AUTO, CURRENCIES, EXAMPLE_REQUESTS } from "@/lib/mark
 import { useStartRun } from "@/lib/queries";
 
 /** Builds the POST /runs body, leaving out settings left on "Auto". */
-function toStartRunRequest(request: string, country: string, currency: string): StartRunRequest {
+function toStartRunRequest(request: string, country: string, currency: string, reviewPlan: boolean): StartRunRequest {
   return {
     request: request.trim(),
     ...(country !== AUTO && { country }),
     ...(currency !== AUTO && { currency }),
+    review_plan: reviewPlan,
   };
 }
 
@@ -40,6 +42,7 @@ export function NewRunForm({ onStarted, warmup }: NewRunFormProps) {
   const [request, setRequest] = useState("");
   const [country, setCountry] = useState(AUTO);
   const [currency, setCurrency] = useState(AUTO);
+  const [reviewPlan, setReviewPlan] = useState(false);
   const [showEmptyError, setShowEmptyError] = useState(false);
   const [waitingForServer, setWaitingForServer] = useState(false);
   const startRun = useStartRun();
@@ -73,7 +76,7 @@ export function NewRunForm({ onStarted, warmup }: NewRunFormProps) {
       setShowEmptyError(true);
       return;
     }
-    const body = toStartRunRequest(request, country, currency);
+    const body = toStartRunRequest(request, country, currency, reviewPlan);
     if (warmup.status === "ready") start(body);
     else startWhenReady(body);
   };
@@ -220,6 +223,22 @@ export function NewRunForm({ onStarted, warmup }: NewRunFormProps) {
                   {currencyError}
                 </p>
               )}
+            </div>
+            <div className="flex items-start gap-3 sm:col-span-2">
+              <Checkbox
+                id="review-plan"
+                checked={reviewPlan}
+                onCheckedChange={(checked) => setReviewPlan(checked === true)}
+                disabled={busy}
+                aria-describedby="review-plan-hint"
+                className="mt-0.5"
+              />
+              <div className="space-y-1">
+                <Label htmlFor="review-plan">Review the search plan before fetching</Label>
+                <p id="review-plan-hint" className="text-sm text-muted-foreground">
+                  The run pauses after planning so you can approve or edit the titles and location.
+                </p>
+              </div>
             </div>
           </fieldset>
 

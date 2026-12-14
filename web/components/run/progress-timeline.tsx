@@ -115,7 +115,7 @@ export function ProgressTimeline({ steps, phase }: { steps: TimelineStep[]; phas
                 ? steps.length === 0
                   ? "Starting the agent…"
                   : "Working on the next step…"
-                : "Paused: the agent needs your answers"}
+                : "Paused: the agent needs your input"}
             </span>
           </li>
         )}

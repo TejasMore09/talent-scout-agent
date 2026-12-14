@@ -2,7 +2,7 @@
  * Mock-mode persistence: runs live in localStorage so history, page refreshes and
  * direct links work without a backend. Seeded with a few runs on first use.
  */
-import type { NodeTiming, QaPair, RunRecord } from "@/lib/api/types";
+import type { NodeTiming, PlanDecision, QaPair, RunRecord } from "@/lib/api/types";
 
 /** Which scripted path a mock run follows. */
 export type MockScenario = "clear" | "clarify" | "scarce" | "unsupported" | "failure";
@@ -29,12 +29,14 @@ export interface StoredRun {
   assumptions: string[];
   /** Steps completed at the last checkpoint (interrupt, done or error). */
   timings: NodeTiming[];
+  /** The user's decision at the plan review pause (review_plan runs), once made. */
+  planDecision?: PlanDecision;
   /** Mock-only: number-validator lines to show for this run, as write_brief logs them. */
   validatorErrors?: string[];
 }
 
 /** Bump the version when the seed runs change, so browsers reseed. */
-const STORAGE_KEY = "scout-mock-runs-v4";
+const STORAGE_KEY = "scout-mock-runs-v5";
 
 /** Used during server rendering and when localStorage is unavailable. */
 let memoryStore: Record<string, StoredRun> | null = null;
@@ -120,8 +122,10 @@ function record(fields: Partial<RunRecord> & Pick<RunRecord, "run_id" | "request
   return {
     country: null,
     currency: null,
+    review_plan: false,
     status: "completed",
     questions: [],
+    pending_plan: null,
     error: null,
     created_at: "2026-12-13T10:12:31.000Z",
     updated_at: "2026-12-13T10:12:52.000Z",
@@ -163,6 +167,31 @@ function seedRuns(): Record<string, StoredRun> {
       qaLog: [],
       assumptions: [],
       timings: FULL_TIMINGS,
+    },
+    {
+      // Started with review_plan: paused after planning, waiting for the user to approve or edit.
+      record: record({
+        run_id: "a7c2e9f4-5d18-4b63-9e07-2f8b6d1c4a95",
+        request_text: "Backend Developer, Hyderabad",
+        review_plan: true,
+        status: "awaiting_input",
+        pending_plan: {
+          titles: ["Backend Developer", "Lead Backend Developer", "Backend Developer Specialist"],
+          location: "Hyderabad",
+          country: "in",
+          max_days_old: 30,
+          target_postings: 100,
+        },
+        created_at: "2026-12-14T08:20:11.000Z",
+        updated_at: "2026-12-14T08:20:17.000Z",
+      }),
+      scenario: "clear",
+      resolved: { role: "Backend Developer", location: "Hyderabad" },
+      round: 0,
+      pendingQuestions: [],
+      qaLog: [],
+      assumptions: [],
+      timings: FULL_TIMINGS.slice(0, 2),
     },
     {
       record: record({

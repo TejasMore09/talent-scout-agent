@@ -179,7 +179,10 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
 
   return (
     <div className="grid gap-6 lg:grid-cols-2">
-      <NoteCard title="Clarifying questions" description="What the agent asked before searching, and your answers.">
+      <NoteCard
+        title="Questions and plan review"
+        description="What the agent asked before searching, your answers, and your decision on the search plan."
+      >
         {qaLog.length === 0 ? (
           <p className="text-sm text-muted-foreground">The request was clear: no questions asked.</p>
         ) : (

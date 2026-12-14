@@ -11,7 +11,7 @@ const STATUS_STYLE: Record<RunStatus, { label: string; icon: LucideIcon; classNa
   pending: { label: "Pending", icon: CircleDashed, className: "border-border bg-muted text-muted-foreground" },
   running: { label: "Running", icon: Loader2, className: "border-primary/30 bg-primary/10 text-primary" },
   awaiting_input: {
-    label: "Needs answers",
+    label: "Needs input",
     icon: MessageCircleQuestion,
     className: "border-warning/30 bg-warning-soft text-warning",
   },

@@ -10,6 +10,8 @@
  *    (e.g. "Engineer, Texas", "Data Analyst")
  *  - a city in a country Adzuna doesn't cover ("Nurse, Tokyo") → completes with 0 postings
  *  - anything else ("Data Analyst, Bangalore") → runs straight to a brief
+ * With review_plan, any of these except "fail" pauses after planning for the user to approve or
+ * edit the search plan; an edit changes the titles and location the brief reports.
  * A seniority word in the request ("Fresher Data Analyst, Pune") is recorded, never searched,
  * and the brief ends with the code-written seniority insight.
  */
@@ -19,6 +21,8 @@ import {
   type BatchResult,
   type FetchAttempt,
   type NodeTiming,
+  type PlanDecision,
+  type PlanForReview,
   type RunDetail,
   type RunEvent,
   type RunEventDataMap,
@@ -214,6 +218,39 @@ function searchPlan(context: MarketContext): SearchPlan {
   };
 }
 
+/** The plan after the user's review: an edit replaces the titles and/or the location. */
+function withPlanEdit(plan: SearchPlan, decision: PlanDecision | undefined): SearchPlan {
+  if (decision?.action !== "edit") return plan;
+  return {
+    ...plan,
+    title_variants: decision.titles?.length ? decision.titles : plan.title_variants,
+    location: decision.location || plan.location,
+  };
+}
+
+/** The part of the plan shown at a plan review pause. */
+function planForReview(plan: SearchPlan): PlanForReview {
+  return {
+    titles: plan.title_variants,
+    location: plan.location,
+    country: plan.country_code,
+    max_days_old: plan.max_days_old,
+    target_postings: plan.target_postings,
+  };
+}
+
+/** How the run notes record the decision: "Approved as planned" or "Edited: …". */
+function planDecisionNote(decision: PlanDecision): string {
+  if (decision.action === "approve") return "Approved as planned";
+  const changes = [
+    ...(decision.titles?.length ? [`titles ${decision.titles.join(", ")}`] : []),
+    ...(decision.location ? [`location ${decision.location}`] : []),
+  ];
+  return `Edited: ${changes.join("; ")}`;
+}
+
+const PLAN_REVIEW_QUESTION = "Review the search plan before fetching";
+
 /** The assumption the backend states when a seniority was asked for. */
 function seniorityAssumption(seniority: string): string {
   return (
@@ -312,7 +349,7 @@ interface Research {
 
 function simulateResearch(run: StoredRun): Research {
   const context = marketContext(run);
-  const plan = searchPlan(context);
+  const plan = withPlanEdit(searchPlan(context), run.planDecision);
   const generated = generatePostings(context);
   const droppedSkills = filterSkills(generated, plan.title_variants);
   const fetchLog = context.unsupported
@@ -588,6 +625,7 @@ function briefOf(runId: string): RunDetail & { brief: NonNullable<RunDetail["bri
 /** How a stream segment ends. */
 type Ending =
   | { kind: "interrupt"; questions: PendingQuestion[] }
+  | { kind: "plan_review"; plan: PlanForReview }
   | { kind: "done" }
   | { kind: "error"; message: string };
 
@@ -596,10 +634,24 @@ function planSegment(run: StoredRun): { steps: ScriptStep[]; ending: Ending } {
   if (run.scenario === "failure") {
     return { steps: [...UNDERSTAND_STEPS, ...failureSteps(run)], ending: { kind: "error", message: FAILURE_MESSAGE } };
   }
-  const research = (): ScriptStep[] => researchSteps(simulateResearch(run));
-  if (run.scenario !== "clarify") {
-    return { steps: [...UNDERSTAND_STEPS, ...research()], ending: { kind: "done" } };
-  }
+  const research = (before: ScriptStep[]): { steps: ScriptStep[]; ending: Ending } => {
+    const steps = researchSteps(simulateResearch(run)); // starts with plan_search
+    if (!run.record.review_plan) return { steps: [...before, ...steps], ending: { kind: "done" } };
+    if (!run.planDecision) {
+      // Pause right after planning: nothing is fetched until the user decides.
+      const plan = planForReview(withPlanEdit(searchPlan(marketContext(run)), undefined));
+      return { steps: [...before, steps[0]], ending: { kind: "plan_review", plan } };
+    }
+    // The resumed execution starts by recording the decision.
+    const reviewed: ScriptStep = {
+      node: "review_plan",
+      label: "Search plan reviewed",
+      ms: 9,
+      detail: planDecisionNote(run.planDecision),
+    };
+    return { steps: [reviewed, ...steps.slice(1)], ending: { kind: "done" } };
+  };
+  if (run.scenario !== "clarify") return research(UNDERSTAND_STEPS);
 
   // Clarify scenario.
   if (run.round === 0) {
@@ -609,7 +661,7 @@ function planSegment(run: StoredRun): { steps: ScriptStep[]; ending: Ending } {
     // Some round-1 answers were blank: ask those once more.
     return { steps: AFTER_ANSWERS_STEPS, ending: { kind: "interrupt", questions: run.pendingQuestions } };
   }
-  return { steps: [...AFTER_ANSWERS_STEPS, ...research()], ending: { kind: "done" } };
+  return research(AFTER_ANSWERS_STEPS);
 }
 
 function makeEvent<K extends RunEventType>(type: K, runId: string, data: RunEventDataMap[K]): RunEvent {
@@ -674,10 +726,15 @@ function streamRun(runId: string, handlers: RunStreamHandlers): () => void {
       saveRun(run);
       emit(
         makeEvent("interrupt", runId, {
+          kind: "questions",
           questions: ending.questions.map((q) => q.text),
           round: run.round === 1 ? 1 : 2,
         }),
       );
+    } else if (ending.kind === "plan_review") {
+      updateRecord(run, { status: "awaiting_input", questions: [], pending_plan: ending.plan });
+      saveRun(run);
+      emit(makeEvent("interrupt", runId, { kind: "plan_review", plan: ending.plan }));
     } else if (ending.kind === "error") {
       updateRecord(run, { status: "failed", error: ending.message });
       saveRun(run);
@@ -717,8 +774,10 @@ export const mockClient: ScoutClient = {
         request_text: requestText,
         country: body.country ?? null,
         currency: body.currency ?? null,
+        review_plan: body.review_plan ?? false,
         status: "pending",
         questions: [],
+        pending_plan: null,
         error: null,
         created_at: createdAt,
         updated_at: createdAt,
@@ -741,6 +800,20 @@ export const mockClient: ScoutClient = {
     if (!run) throw new ApiError("run_not_found", `No run with id ${runId}.`, 404);
     if (run.record.status !== "awaiting_input") {
       throw new ApiError("invalid_run_state", `Run is ${run.record.status}, not awaiting_input.`, 409);
+    }
+
+    if (run.record.pending_plan) {
+      if (!("plan" in body)) {
+        throw new ApiError("invalid_resume", "This run is waiting for a plan decision, not answers.", 422);
+      }
+      run.planDecision = body.plan;
+      run.qaLog.push({ question: PLAN_REVIEW_QUESTION, answer: planDecisionNote(body.plan) });
+      updateRecord(run, { status: "pending", pending_plan: null });
+      saveRun(run);
+      return run.record;
+    }
+    if (!("answers" in body)) {
+      throw new ApiError("invalid_resume", "This run is waiting for answers, not a plan decision.", 422);
     }
 
     const stillOpen: PendingQuestion[] = [];
