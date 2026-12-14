@@ -55,7 +55,8 @@ class SearchPlan(BaseModel):
         min_length=1, max_length=5, description="2-4 job titles employers use for this role, most common first."
     )
     location: str = Field(description="Location to search, as Adzuna's 'where' parameter, e.g. 'Bangalore'.")
-    country_code: str = Field(description="Two-letter Adzuna country code, lowercase, e.g. 'in', 'us', 'gb'.")
+    country_code: str = Field(description="Two-letter ISO code, lowercase, of the country the location is in, "
+                                          "e.g. 'in', 'us', 'gb'; 'jp' for Tokyo even though Adzuna has no Japan.")
     max_days_old: int = Field(default=30, ge=1, le=90, description="Only postings from the last N days.")
     target_postings: int = Field(default=100, ge=10, le=300, description="How many postings we aim to analyse.")
     seniority: str | None = Field(

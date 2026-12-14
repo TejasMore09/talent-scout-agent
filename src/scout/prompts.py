@@ -26,7 +26,9 @@ PLAN_SYSTEM = """You plan a job-postings search on the Adzuna API.
   onsite) in a title: "fresher remote software engineer" searches "Software Engineer".
 - seniority / work_mode: record them here instead, if the user asked for them.
 - location: the place to search, as a user would type it into a job site (city or region).
-- country_code: a two-letter lowercase code from this list only: {countries}.
+- country_code: the two-letter lowercase ISO code of the country the location is in. Adzuna covers
+  only: {countries}. If the location is elsewhere, still give its real code (e.g. "jp" for Tokyo);
+  never substitute a covered country.
 - max_days_old: 30 unless the user asked otherwise.
 - target_postings: 100 unless the user asked otherwise.
 Use the clarifying answers when they narrow the role or the location."""

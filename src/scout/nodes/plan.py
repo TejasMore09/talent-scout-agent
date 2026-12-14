@@ -56,6 +56,9 @@ async def plan_search(state: AgentState) -> dict[str, Any]:
     if level_note:
         update["assumptions"] = [*update.get("assumptions", []), level_note]
 
+    if plan.country_code not in settings.adzuna_countries:
+        update["errors"] = [*update.get("errors", []), unsupported_country_error(plan.country_code,
+                                                                                  settings.adzuna_countries)]
     update["plan"] = plan
     update["search_titles"] = plan.title_variants  # attempt 1 searches every variant
     update["fetch_attempt"] = 1
@@ -64,6 +67,12 @@ async def plan_search(state: AgentState) -> dict[str, Any]:
          f"({plan.country_code}), last {plan.max_days_old} days")
     ]
     return update
+
+
+def unsupported_country_error(country: str, supported: list[str]) -> str:
+    """The run stops searching: Adzuna has no postings for this country, and no other country stands in."""
+    return (f"plan_search: Adzuna has no job postings for country '{country}', so no market data could be "
+            f"fetched. Supported countries: {', '.join(supported)}")
 
 
 def finalise_plan(plan: SearchPlan, request: HiringRequest) -> SearchPlan:

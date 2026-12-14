@@ -125,3 +125,41 @@ def test_cache_skips_repeat_requests() -> None:
 
 def test_fake_posting_matches_compact_shape() -> None:
     assert set(fake_posting(1)) == set(compact_posting(adzuna_result(1)))
+
+
+def test_disk_cache_survives_a_new_process_and_never_stores_the_key(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    settings = Settings(_env_file=None, adzuna_app_id="test-id", adzuna_app_key="secret-key-123",
+                        adzuna_cache_dir=str(tmp_path))
+    monkeypatch.setattr(tools, "get_settings", lambda: settings)
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(200, json={"count": 1, "results": [adzuna_result(1)]})
+
+    first = run_search(handler)
+    tools.clear_cache()                      # a new process: the in-memory cache is empty
+    second = run_search(handler)
+    assert calls["n"] == 1 and second["postings"] == first["postings"]
+    files = list(tmp_path.iterdir())
+    assert len(files) == 1 and files[0].suffix == ".json"
+    text = files[0].read_text(encoding="utf-8")
+    assert "secret-key-123" not in text and "test-id" not in text
+
+
+def test_failed_pages_are_not_cached_on_disk(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    settings = Settings(_env_file=None, adzuna_app_id="test-id", adzuna_app_key="k", adzuna_cache_dir=str(tmp_path))
+    monkeypatch.setattr(tools, "get_settings", lambda: settings)
+    run_search(lambda request: httpx.Response(401, json={}))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_unreadable_disk_cache_falls_back_to_the_api(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    settings = Settings(_env_file=None, adzuna_app_id="test-id", adzuna_app_key="k", adzuna_cache_dir=str(tmp_path))
+    monkeypatch.setattr(tools, "get_settings", lambda: settings)
+    handler = lambda request: httpx.Response(200, json={"count": 1, "results": [adzuna_result(1)]})  # noqa: E731
+    run_search(handler)
+    tools.clear_cache()
+    next(tmp_path.iterdir()).write_text("{not json", encoding="utf-8")
+    assert len(run_search(handler)["postings"]) == 1

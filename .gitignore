@@ -19,6 +19,7 @@ venv/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.cache/
 *.egg-info/
 dist/
 build/
@@ -38,3 +39,6 @@ Thumbs.db
 # local run output (samples/ IS committed)
 /runs/
 *.log
+
+# eval run details (results.md is committed)
+evals/runs/

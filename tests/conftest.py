@@ -22,7 +22,7 @@ PINNED = {
     "LLM_MODEL": "test-model",
     "LLM_FALLBACK_MODEL": "",
     "LLM_FAST_THINKING_LEVEL": "low",
-    "ADZUNA_CACHE_DIR": "",
+    "ADZUNA_CACHE_DIR": "none",   # disk cache off unless a test turns it on
 }
 
 

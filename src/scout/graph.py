@@ -81,6 +81,9 @@ def route_enough(state: AgentState) -> Literal["broaden", "merge_analysis"] | li
     settings = get_settings()
     # state["postings"] holds only KEPT postings (deduped + passed the title filter), never raw fetched.
     kept = len(state["postings"])
+    plan = state.get("plan")
+    if plan is not None and plan.country_code not in settings.adzuna_countries:
+        return fan_out_batches(state)  # no country to search: broadening cannot help (plan_search logged it)
     if needs_broaden(kept, state["fetch_attempt"], settings.min_postings, settings.max_fetch_retries):
         return "broaden"
     return fan_out_batches(state)

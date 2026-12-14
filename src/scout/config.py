@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     adzuna_default_country: str = "in"
     adzuna_countries: list[str] = ADZUNA_COUNTRIES  # countries Adzuna serves; others are rejected
     adzuna_cache_ttl_seconds: int = 3600            # reuse identical Adzuna responses for 1 hour
+    # Optional on-disk copy of Adzuna pages (same query, same day), so eval reruns cost nothing.
+    # Unset or "none" = off. Never holds the API key: keys are hashes of the query only.
+    adzuna_cache_dir: str | None = None
 
     # Persistence and API
     database_url: SecretStr | None = None           # Neon Postgres; needed from Phase 6 (API)

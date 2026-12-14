@@ -4,15 +4,19 @@ Design rules:
 - Never raise. Every failure becomes an error string in the returned dict, so the
   graph keeps going and the brief's run notes can say what went wrong.
 - Fetch several result pages concurrently (asyncio.gather) within the page cap.
-- Cache successful pages in-process for 1 hour (same query, same day -> same answer).
+- Cache successful pages in-process for 1 hour (same query, same day -> same answer), and on disk
+  too when ADZUNA_CACHE_DIR is set (the eval set uses it so reruns are cheap).
 - Only individual postings are used; Adzuna's salary histogram/history endpoints never are.
 """
 
 import asyncio
+import hashlib
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from datetime import date
+from pathlib import Path
 from typing import Annotated, Any
 
 import httpx
@@ -38,8 +42,43 @@ _CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 
 
 def clear_cache() -> None:
-    """Forget every cached page (used by tests)."""
+    """Forget every in-process cached page (used by tests). The disk cache is a folder you can delete."""
     _CACHE.clear()
+
+
+def disk_cache_path(key: tuple[Any, ...]) -> Path | None:
+    """Where a page lives in the disk cache, or None if the disk cache is off."""
+    folder = get_settings().adzuna_cache_dir
+    if not folder or folder.strip().lower() == "none":
+        return None
+    digest = hashlib.sha256(json.dumps(key).encode("utf-8")).hexdigest()[:32]
+    return Path(folder) / f"{digest}.json"
+
+
+def read_disk_cache(key: tuple[Any, ...]) -> dict[str, Any] | None:
+    path = disk_cache_path(key)
+    if path is None or not path.is_file():
+        return None
+    try:
+        result: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("adzuna_disk_cache_unreadable path=%s error=%s", path.name, type(exc).__name__)
+        return None
+    return result
+
+
+def write_disk_cache(key: tuple[Any, ...], result: dict[str, Any]) -> None:
+    """Save a successful page (written to a temp file, then renamed, so readers never see half a file)."""
+    path = disk_cache_path(key)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(result), encoding="utf-8")
+        temp.replace(path)
+    except OSError as exc:
+        logger.warning("adzuna_disk_cache_write_failed path=%s error=%s", path.name, type(exc).__name__)
 
 
 def compact_posting(raw: dict[str, Any]) -> dict[str, Any]:
@@ -135,7 +174,11 @@ async def search_jobs_impl(
         cached = _CACHE.get(key)
         if cached and cached[0] > time.monotonic():
             return cached[1]
-        result = await fetch_adzuna_page(http, country, page, params, sleep)
+        result = read_disk_cache(key)
+        if result is None:
+            result = await fetch_adzuna_page(http, country, page, params, sleep)
+            if result["ok"]:
+                write_disk_cache(key, result)
         if result["ok"]:
             _CACHE[key] = (time.monotonic() + settings.adzuna_cache_ttl_seconds, result)
         return result
