@@ -72,8 +72,7 @@ Progress `node` values, in the usual order (`label` is the human-readable text):
 
 | node | label | Phase |
 |---|---|---|
-| `intake` | Request parsed | 1 |
-| `assess_clarity` | Clarity checked | 1 |
+| `understand_request` | Request understood (one LLM call parses the request and judges clarity; runs again after each round of answers) | 5 |
 | `clarify` | Answers recorded | 1 |
 | `plan_search` | Search planned | 1 |
 | `fetch_agent` | Choosing searches (the model picks titles and pages; runs again after each tool round) | 2 |
@@ -106,8 +105,7 @@ New nodes appear as the graph grows. The client must render any unknown `node` u
 
 Example stream for an ambiguous request ("Engineer, Texas"):
 ```
-event: progress   data: {"type":"progress","data":{"node":"intake","label":"Request parsed","ms":3261},…}
-event: progress   data: {"type":"progress","data":{"node":"assess_clarity","label":"Clarity checked","ms":3180},…}
+event: progress   data: {"type":"progress","data":{"node":"understand_request","label":"Request understood","ms":3410},…}
 event: interrupt  data: {"type":"interrupt","data":{"round":1,"questions":[
                     "What engineering discipline are you hiring for (e.g., Software, Mechanical, Civil)?",
                     "All of Texas, or a specific city (e.g., Austin, Dallas, Houston)?"]},…}
@@ -144,7 +142,7 @@ Response `200`:
   "brief_markdown": "# Talent market brief: … | null",
   "run_notes": [ "Search plan: Software Engineer, … in Austin, TX (us), last 30 days" ],
   "errors": [ "fetch: Adzuna HTTP 503 on page 2 after 3 attempts" ],
-  "timings": [ { "node": "intake", "ms": 3261 }, { "node": "tools", "ms": 2168 } ]
+  "timings": [ { "node": "understand_request", "ms": 3410 }, { "node": "tools", "ms": 2168 } ]
 }
 ```
 `summary` is the `done` event's summary, so the run page can read `summary.country_fallback` directly. `postings` holds only the postings kept after dedupe and the title filter. `posting_analysis` has one entry per kept posting (the LLM's reading; `source: "code"` where the LLM gave no answer). `relevant_ids` are the postings every stat is computed on: relevant AND not overseas (`null` until the batches have run). `errors` merges fetch errors and step errors. Errors: `404 run_not_found`.
@@ -258,7 +256,16 @@ interface Stats {
   };
   excluded_overseas: number;                       // jobs outside the country (Phase 4), not in any stat
   excluded_not_relevant: number;                   // another job (Phase 4), not in any stat
-  skills: SkillCount[];                            // top 10, each skill counted once per posting
+  funnel: {                                        // Phase 5: the ONE source for every posting count shown
+    fetched: number;                               // raw from Adzuna, all attempts
+    unique: number;                                // after dedupe
+    after_title_filter: number;                    // kept postings (= state.postings)
+    analysed: number;                              // read by the batch analysis
+    relevant: number;                              // = postings_relevant; every stat uses these
+    excluded_overseas: number; excluded_not_relevant: number;   // relevant + both = after_title_filter
+  } | null;
+  employer_concentration: { name: string; count: number; share: number } | null;  // top employer > 20% of relevant
+  skills: SkillCount[];                            // top 10, concrete skills only, ranked by employers then postings
   postings_with_skills: number;                    // postings with at least one skill read
   seniority: {                                     // only when the user asked for a seniority
     requested: string; level: "intern" | "junior" | "mid" | "senior" | "unknown";
@@ -273,9 +280,17 @@ interface Stats {
   } | null;
   evidence: Record<string, string[]>;              // number path -> posting ids, e.g. "pay.median", "recency.le_7d",
                                                    // "top_employers.0.count", "pay.distribution.2.count",
-                                                   // "skills.0.count", "seniority.share_requested", "excluded_overseas"
+                                                   // "skills.0.count", "skills.0.employers", "seniority.share_requested",
+                                                   // "excluded_overseas", "funnel.relevant", "employer_concentration.share"
 }
-interface SkillCount { skill: string; count: number; share: number; posting_ids: string[] }   // share of relevant postings
+interface SkillCount {
+  skill: string;
+  count: number;                                   // postings asking for it (once per posting)
+  employers: number;                               // distinct employers asking for it: the ranking key (Phase 5)
+  share: number;                                   // count / relevant postings
+  posting_ids: string[];
+}
+// Show both, e.g. "Elasticsearch: 11 postings from 1 employer". Skill confidence comes from `employers`.
 
 type Confidence = "High" | "Medium" | "Low";
 
@@ -299,7 +314,7 @@ interface MarketBrief {
 ```
 Every number in `MarketBrief` and `Stats` is computed in code from the postings; the LLM only writes the wording. `Stats.evidence` names the postings behind each number, so the Evidence tab can filter to them and the brief's number validator can trace them. Every number except `postings_fetched` (traced via `fetch_log`) has an entry when it is non-zero.
 
-Brief rules (Phase 4): the LLM writes only `summary`, each insight's `finding` + `evidence_keys`, and `hiring_outlook.reason`. Code sets everything else. A number validator checks every number in the summary, findings and reason against `Stats`; a failing sentence is regenerated once with the exact facts, else dropped and listed in `run_notes.errors` ("validator: dropped …"). With `outlook.limited_data`, the reason is `outlook.basis` verbatim. When the user asked for a seniority, the last insight is code-written: "Only 7% of relevant postings (7 of 97) target junior-level candidates ('fresher' requested)", key `seniority.share_requested`. If the LLM gives no brief, a plain template brief is built from the same facts and an error says so.
+Brief rules (Phase 4): the LLM writes only `summary`, each insight's `finding` + `evidence_keys`, and `hiring_outlook.reason`. Code sets everything else. A number validator checks every number in the summary, findings and reason against `Stats`; a failing sentence is regenerated once with the exact facts, else dropped and listed in `run_notes.errors` ("validator: dropped …"). With `outlook.limited_data`, the reason is `outlook.basis` verbatim. Phase 5: insights are one plain finding each, with no "evidence is limited" filler (code strips it; the confidence chip carries that). Pay spread reads "P75 is 1.24x P25". If one employer posts more than 20% of relevant postings, a code-written insight says so: "Elastic posted 12 of 40 relevant postings (30%), so counts lean on one employer" (key `employer_concentration.share`). When the user asked for a seniority, the last insight is code-written: "Only 7% of relevant postings (7 of 97) target junior-level candidates ('fresher' requested)", key `seniority.share_requested`. If the LLM gives no brief, a plain template brief is built from the same facts and an error says so.
 
 ### Brief download (service ready; HTTP route in Phase 6)
 `service.export_brief(run_id)` returns `{ document, markdown }`: `document` is brief.json (`{ "brief": MarketBrief, "stats": Stats }`) and `markdown` is brief.md (summary, outlook + basis, insights with confidence and posting counts, recommendations, key numbers, top skills, top employers, an evidence sample of 5 links, run notes). Planned routes: `GET /runs/{run_id}/brief.json` and `GET /runs/{run_id}/brief.md`; `409 brief_not_ready` until the run has a brief.
