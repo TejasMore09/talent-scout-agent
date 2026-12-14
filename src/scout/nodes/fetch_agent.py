@@ -7,6 +7,7 @@ from the plan). Code then guarantees coverage in collect_postings, so a lazy or 
 model can never shrink the search.
 """
 
+import asyncio
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
@@ -49,7 +50,15 @@ async def fetch_agent(state: AgentState) -> dict[str, Any]:
         opening.append(HumanMessage(fetch_brief(state["search_titles"], plan.target_postings,
                                                 settings.max_pages_per_fetch)))
 
-    reply = await llm.tool_call(FETCH_AGENT_SYSTEM, [*messages, *opening], [tools.search_jobs])
+    timeout = settings.fetch_agent_timeout_seconds
+    try:
+        reply = await asyncio.wait_for(
+            llm.tool_call(FETCH_AGENT_SYSTEM, [*messages, *opening], [tools.search_jobs]), timeout)
+    except TimeoutError:  # a slow model turn must not hold the run: code searches the planned titles instead
+        return {
+            "messages": opening,
+            "errors": [f"fetch_agent: the model took over {timeout:g} s; code searched the planned titles"],
+        }
     if reply is None:
         return {
             "messages": opening,
