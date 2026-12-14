@@ -7,16 +7,21 @@ The Next.js frontend for the Talent Market Scout agent. You start a run, answer 
 ```bash
 cd web
 npm install
-cp .env.example .env.local   # mock mode is on by default
+cp .env.example .env.local   # calls the API at localhost:8000; set NEXT_PUBLIC_USE_MOCKS=true for fixtures
 npm run dev                  # http://localhost:3000
 ```
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `NEXT_PUBLIC_API_URL` | `http://localhost:8000` | Base URL of the FastAPI backend |
-| `NEXT_PUBLIC_USE_MOCKS` | `true` in `.env.example` | `true` = in-browser fixtures, `false` = the real API |
+| `NEXT_PUBLIC_API_URL` | `http://localhost:8000` | Base URL of the FastAPI backend (production: the Render URL) |
+| `NEXT_PUBLIC_USE_MOCKS` | `false` in `.env.example` | `false` = the real API, `true` = in-browser fixtures |
 
-Both are public (inlined at build time), so restart `npm run dev` after changing them. To use the live API, set `NEXT_PUBLIC_USE_MOCKS=false`. The backend must allow this origin in CORS (`WEB_ORIGIN`, e.g. `http://localhost:3000`).
+Both are public (inlined at build time), so restart `npm run dev` after changing them. The backend must allow this origin in CORS (`WEB_ORIGIN`, e.g. `http://localhost:3000`).
+
+Against the real API:
+- **Waking the server.** The API runs on Render's free tier and sleeps when idle. The new-run page pings `GET /health` on load; with no answer in 2 s it shows "Waking up the server", polls every 3 s and gives up after 90 s (with Retry). Pressing Scout meanwhile waits and sends the run once the server answers; a run whose POST finds no server waits the same way.
+- **Stream.** Every SSE event has an id. A dropped connection is left to EventSource, which reconnects with `Last-Event-ID` (the server sends only later events); after 3 failed reconnects the panel shows "Connection lost" and Retry reopens `…/stream?last_event_id=<last id>`. A stream the server ends with no terminal event (204 or an HTTP error) is followed by `GET /runs/{id}`, and the page shows that state. A reloaded page reattaches without a cursor: the server replays the current execution, so the timeline shows only the steps before it from `GET /runs/{id}`.
+- **Errors.** 429, 413 and 503 get plain messages; a 422 is shown next to its field (request ≤ 500 characters, answers ≤ 300, at most 3).
 
 Checks: `npm run lint`, `npx tsc --noEmit`, `npm run build`.
 
@@ -55,9 +60,12 @@ Postings are generated from the run id, so they are the same on every load. Each
 |---|---|
 | `lib/api/types.ts` | Every contract type in one file (backend Phase 5) |
 | `lib/api/client.ts` | `ScoutClient` interface; `getClient()` picks the HTTP or mock client |
-| `lib/api/http-client.ts` | `fetch` wrappers; non-2xx `{error:{code,message}}` → `ApiError` |
-| `lib/api/stream.ts` | `EventSource` reader; closes on `interrupt`/`done`/`error` so it never auto-reconnects |
-| `lib/hooks/use-run-stream.ts` | Reducer from SSE events to UI state (steps, questions, phase); `reconnect()` after resume |
+| `lib/api/http-client.ts` | `fetch` wrappers for every endpoint, including `/health` |
+| `lib/api/errors.ts` | Non-2xx `{error:{code,message}}` → `ApiError` with a friendly message and, for a 422, its field |
+| `lib/api/limits.ts` | The API's input limits, shared by the inputs |
+| `lib/api/stream.ts` | `EventSource` reader: closes on `interrupt`/`done`/`error`, lets the browser reconnect on a drop, gives up after 3 failures, reports a server-ended stream |
+| `lib/hooks/use-run-stream.ts` | Reducer from SSE events to UI state (steps, questions, phase); tracks the last event id; `continueAfterAnswers()` and `retry()` |
+| `lib/hooks/use-server-warmup.ts` | Pings `/health` until the free-tier API is awake; `whenReady(action)` defers a start |
 | `lib/queries.ts` | TanStack Query hooks: `useRuns`, `useRun`, `useStartRun`, `useResumeRun`, `useDownloadBrief` |
 | `lib/mocks/` | Fixtures (seeded postings and their analysis, batches, stats and brief computed from them), Markdown renderer, localStorage store, scripted mock client |
 | `components/run/` | Form, live panel, timeline, question card, header, badges, runs list |
