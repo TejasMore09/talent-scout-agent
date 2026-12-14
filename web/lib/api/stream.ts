@@ -1,15 +1,22 @@
 /**
- * Reads GET /runs/{id}/stream with the browser's EventSource.
+ * Reads GET /runs/{id}/stream with the browser's EventSource (docs/API_CONTRACT.md, "Stream rules").
  *
- * The server sends named events (`event: progress`, `event: interrupt`, ...), each with a
- * JSON RunEvent as `data`. The stream ends after interrupt, done or error, and we close the
- * EventSource then, so the browser never auto-reconnects and re-runs the graph.
+ * The server keeps one runner per run, so reopening a stream never runs the graph again. Each
+ * event has an SSE id (1, 2, 3 … across pauses); the first carries `retry: 3000`, and a `: ping`
+ * comment arrives every 15 s (EventSource ignores comments).
  *
- * Gotcha: the contract's `error` event shares its name with EventSource's own `error`
- * event (fired on connection problems). A server error arrives as a MessageEvent with
- * string data; a connection problem arrives as a plain Event with no data.
+ * - Terminal event (interrupt, done, error): we close the EventSource, the stream is finished.
+ * - Dropped connection (readyState CONNECTING): we leave it open. EventSource reconnects by itself
+ *   and sends Last-Event-ID, so the server sends only later events. After 3 failed reconnects in a
+ *   row we give up and report the connection as lost; the caller retries with ?last_event_id=.
+ * - Closed by the browser (readyState CLOSED) with no terminal event: the server answered 204
+ *   ("nothing left to send") or an HTTP error. The caller reads GET /runs/{id} to see how it stands.
+ *
+ * Gotcha: the contract's `error` event shares its name with EventSource's own `error` event (fired
+ * on connection problems). A server error is a MessageEvent with string data; a connection problem
+ * is a plain Event with no data.
  */
-import type { CloseStream, RunStreamHandlers } from "@/lib/api/client";
+import type { CloseStream, RunStreamHandlers, StreamOptions } from "@/lib/api/client";
 import type { RunEvent, RunEventType } from "@/lib/api/types";
 
 const EVENT_TYPES: readonly RunEventType[] = ["progress", "interrupt", "brief", "done", "error"];
@@ -20,6 +27,9 @@ export const TERMINAL_EVENT_TYPES: ReadonlySet<RunEventType> = new Set<RunEventT
   "done",
   "error",
 ]);
+
+/** Failed reconnects in a row before we stop and show "Connection lost". */
+const MAX_FAILED_RECONNECTS = 3;
 
 /** Parses one SSE `data` payload into a RunEvent, or returns null if it isn't one. */
 export function parseRunEvent(raw: string): RunEvent | null {
@@ -35,9 +45,21 @@ export function parseRunEvent(raw: string): RunEvent | null {
   }
 }
 
-export function openRunEventSource(url: string, handlers: RunStreamHandlers): CloseStream {
-  const source = new EventSource(url);
+/** The stream URL, with ?last_event_id= when resuming after a known event. */
+export function streamUrl(url: string, lastEventId?: string | null): string {
+  if (!lastEventId) return url;
+  const separator = url.includes("?") ? "&" : "?";
+  return `${url}${separator}last_event_id=${encodeURIComponent(lastEventId)}`;
+}
+
+export function openRunEventSource(
+  url: string,
+  handlers: RunStreamHandlers,
+  { lastEventId }: StreamOptions = {},
+): CloseStream {
+  const source = new EventSource(streamUrl(url, lastEventId));
   let closed = false;
+  let failedAttempts = 0; // connection errors since the last successful open or event
 
   const close: CloseStream = () => {
     closed = true;
@@ -45,6 +67,7 @@ export function openRunEventSource(url: string, handlers: RunStreamHandlers): Cl
   };
 
   const handleMessage = (message: MessageEvent<string>): void => {
+    failedAttempts = 0;
     const event = parseRunEvent(message.data);
     if (event === null) {
       close();
@@ -57,18 +80,40 @@ export function openRunEventSource(url: string, handlers: RunStreamHandlers): Cl
       return;
     }
     if (TERMINAL_EVENT_TYPES.has(event.type)) close();
-    handlers.onEvent(event);
+    handlers.onEvent(event, message.lastEventId || undefined);
   };
+
+  const handleConnectionError = (): void => {
+    if (source.readyState === EventSource.CLOSED) {
+      // The browser won't retry: 204 (nothing left to send) or an HTTP error, before any terminal event.
+      close();
+      handlers.onEnded();
+      return;
+    }
+    // CONNECTING: the browser reconnects on its own, sending Last-Event-ID. The first error is the
+    // drop itself; each later one is a reconnect that failed.
+    failedAttempts += 1;
+    if (failedAttempts > MAX_FAILED_RECONNECTS) {
+      close();
+      handlers.onConnectionLost();
+      return;
+    }
+    handlers.onReconnecting?.(failedAttempts);
+  };
+
+  source.addEventListener("open", () => {
+    if (closed) return;
+    failedAttempts = 0;
+    handlers.onOpen?.();
+  });
 
   for (const type of EVENT_TYPES) {
     source.addEventListener(type, (event: Event) => {
       if (closed) return;
       if (event instanceof MessageEvent && typeof event.data === "string") {
         handleMessage(event);
-      } else {
-        // Native EventSource error: the connection dropped before a terminal event.
-        close();
-        handlers.onConnectionLost();
+      } else if (type === "error") {
+        handleConnectionError();
       }
     });
   }

@@ -28,6 +28,7 @@ import {
   type Stats,
 } from "@/lib/api/types";
 import { titleCase } from "@/lib/format";
+import { stepsBeforeCurrentExecution } from "@/lib/graph-nodes";
 import { ADZUNA_COUNTRIES } from "@/lib/markets";
 import {
   batchErrors,
@@ -619,10 +620,17 @@ function updateRecord(run: StoredRun, fields: Partial<RunRecord>): void {
   run.record = { ...run.record, ...fields, updated_at: nowIso() };
 }
 
+/**
+ * Like the server: one scripted execution per stream. Timings are saved step by step (as checkpoints
+ * are), and reopening a running run replays its current execution from the start. Events carry
+ * ids, but a cursor isn't honoured: the mock never drops a connection.
+ */
 function streamRun(runId: string, handlers: RunStreamHandlers): () => void {
   let cancelled = false;
+  let eventId = 0;
   const emit = (event: RunEvent): void => {
-    if (!cancelled) handlers.onEvent(event);
+    eventId += 1;
+    if (!cancelled) handlers.onEvent(event, String(eventId));
   };
 
   const play = async (): Promise<void> => {
@@ -643,21 +651,22 @@ function streamRun(runId: string, handlers: RunStreamHandlers): () => void {
       return;
     }
 
+    // A reopened stream replays the current execution: forget the steps it had already saved.
+    if (run.record.status === "running") run.timings = stepsBeforeCurrentExecution(run.timings);
     updateRecord(run, { status: "running" });
     saveRun(run);
     const { steps, ending } = planSegment(run);
-    const completedSteps: NodeTiming[] = [];
 
     for (const step of steps) {
       await sleep(waitFor(step));
       if (cancelled) return; // like a dropped connection: the run stays "running"
-      completedSteps.push({ node: step.timingNode ?? step.node, ms: step.ms });
+      run.timings = [...run.timings, { node: step.timingNode ?? step.node, ms: step.ms }];
+      saveRun(run);
       emit(makeEvent("progress", runId, { node: step.node, label: step.label, ms: step.ms, detail: step.detail ?? null }));
     }
     await sleep(200);
     if (cancelled) return;
 
-    run.timings = [...run.timings, ...completedSteps];
     if (ending.kind === "interrupt") {
       run.round += 1;
       run.pendingQuestions = ending.questions;
@@ -691,6 +700,10 @@ function streamRun(runId: string, handlers: RunStreamHandlers): () => void {
 // ---------- The client ----------
 
 export const mockClient: ScoutClient = {
+  async health() {
+    return { status: "ok", persistence: "memory" };
+  },
+
   async startRun(body) {
     await sleep(NETWORK_DELAY_MS);
     const requestText = body.request.trim();

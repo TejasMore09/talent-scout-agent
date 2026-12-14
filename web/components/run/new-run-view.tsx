@@ -6,9 +6,11 @@ import { Plus } from "lucide-react";
 
 import { NewRunForm } from "@/components/run/new-run-form";
 import { RunLivePanel } from "@/components/run/run-live-panel";
+import { ServerWarmupBanner } from "@/components/run/server-warmup-banner";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { RunRecord } from "@/lib/api/types";
+import { useServerWarmup } from "@/lib/hooks/use-server-warmup";
 
 /**
  * The "/" flow: form → POST /runs → live progress (and questions if the agent asks)
@@ -17,13 +19,21 @@ import type { RunRecord } from "@/lib/api/types";
 export function NewRunView() {
   const router = useRouter();
   const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
+  const warmup = useServerWarmup(); // pings /health on load: the free-tier API may be asleep
   const runId = activeRun?.run_id;
 
   const openBrief = useCallback(() => {
     if (runId) router.push(`/runs/${runId}`);
   }, [router, runId]);
 
-  if (!activeRun) return <NewRunForm onStarted={setActiveRun} />;
+  if (!activeRun) {
+    return (
+      <div className="space-y-4">
+        <ServerWarmupBanner warmup={warmup} />
+        <NewRunForm onStarted={setActiveRun} warmup={warmup} />
+      </div>
+    );
+  }
 
   const startOver = (
     <Button variant="outline" size="sm" onClick={() => setActiveRun(null)}>

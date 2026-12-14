@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, type ReactNode } from "react";
-import { AlertCircle, CheckCircle2, RefreshCw, WifiOff } from "lucide-react";
+import { AlertCircle, CheckCircle2, Loader2, RefreshCw, WifiOff } from "lucide-react";
 
 import { ProgressTimeline } from "@/components/run/progress-timeline";
 import { QuestionCard } from "@/components/run/question-card";
@@ -9,6 +9,7 @@ import { ErrorState } from "@/components/states";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import type { NodeTiming } from "@/lib/api/types";
+import { isFieldError } from "@/lib/api/errors";
 import { useRunStream } from "@/lib/hooks/use-run-stream";
 import { useResumeRun } from "@/lib/queries";
 
@@ -38,12 +39,20 @@ export function RunLivePanel({ runId, pausedQuestions, pastSteps, onDone, failur
   }, [phase, onDone]);
 
   const submitAnswers = (answers: string[]): void => {
-    resume.mutate(answers, { onSuccess: () => stream.reconnect() });
+    resume.mutate(answers, { onSuccess: () => stream.continueAfterAnswers() });
   };
 
   return (
     <div className="space-y-6">
       <ProgressTimeline steps={stream.steps} phase={phase} />
+
+      {phase === "streaming" && stream.reconnectAttempt > 0 && (
+        <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+          <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+          Connection dropped. Reconnecting (attempt {stream.reconnectAttempt} of 3)… The run keeps going on
+          the server.
+        </p>
+      )}
 
       {phase === "awaiting_input" && (
         <QuestionCard
@@ -53,10 +62,12 @@ export function RunLivePanel({ runId, pausedQuestions, pastSteps, onDone, failur
           round={stream.round}
           submitting={resume.isPending}
           onSubmit={submitAnswers}
+          error={resume.error}
         />
       )}
 
-      {resume.isError && (
+      {/* A rejected answer is shown on its input; anything else here. */}
+      {resume.isError && !isFieldError(resume.error, "answers") && (
         <ErrorState title="Couldn't send your answers" error={resume.error} onRetry={() => resume.reset()} />
       )}
 
@@ -79,10 +90,13 @@ export function RunLivePanel({ runId, pausedQuestions, pastSteps, onDone, failur
           <WifiOff aria-hidden="true" />
           <AlertTitle>Connection lost</AlertTitle>
           <AlertDescription>
-            <p>The progress stream dropped. Reconnecting continues the same run from its last checkpoint.</p>
-            <Button size="sm" variant="outline" className="mt-3" onClick={stream.reconnect}>
+            <p>
+              The progress stream dropped and couldn&apos;t reconnect. The run keeps going on the server;
+              retrying picks up after the last step shown.
+            </p>
+            <Button size="sm" variant="outline" className="mt-3" onClick={stream.retry}>
               <RefreshCw aria-hidden="true" />
-              Reconnect
+              Retry
             </Button>
           </AlertDescription>
         </Alert>

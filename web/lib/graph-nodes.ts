@@ -91,3 +91,15 @@ export function nodeLabel(node: string): string {
   if (batch) return `Analyse batch ${batch[1]}`;
   return GRAPH_NODES[node]?.label ?? node;
 }
+
+/**
+ * The steps a running run finished before its current execution. A stream opened without a cursor
+ * (a reloaded page) replays the current execution from its start, so these are the only steps to
+ * show beforehand. An execution after a pause starts with `clarify` (the answers being recorded);
+ * the first one starts with the run. (A server restart mid-execution also starts a new execution,
+ * mid-graph: then the steps between the last `clarify` and the restart aren't shown again.)
+ */
+export function stepsBeforeCurrentExecution<T extends { node: string }>(timings: readonly T[]): T[] {
+  const lastClarify = timings.map((timing) => timing.node).lastIndexOf("clarify");
+  return lastClarify === -1 ? [] : timings.slice(0, lastClarify);
+}

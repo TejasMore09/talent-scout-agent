@@ -5,31 +5,15 @@
 import { API_URL } from "@/lib/config";
 import type { ScoutClient } from "@/lib/api/client";
 import { openRunEventSource } from "@/lib/api/stream";
+import { errorFromResponse, networkError } from "@/lib/api/errors";
 import {
   ApiError,
-  type ApiErrorBody,
   type BriefDocument,
+  type Health,
   type RunDetail,
   type RunListResponse,
   type RunRecord,
 } from "@/lib/api/types";
-
-function isApiErrorBody(body: unknown): body is ApiErrorBody {
-  if (typeof body !== "object" || body === null || !("error" in body)) return false;
-  const error = (body as { error: unknown }).error;
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    typeof (error as { code?: unknown }).code === "string" &&
-    typeof (error as { message?: unknown }).message === "string"
-  );
-}
-
-function toApiError(body: unknown, status: number): ApiError {
-  if (isApiErrorBody(body)) return new ApiError(body.error.code, body.error.message, status);
-  const code = status >= 500 ? "internal_error" : "bad_response";
-  return new ApiError(code, `The API answered with HTTP ${status}.`, status);
-}
 
 /** Sends one request; a network failure or a non-2xx answer becomes an ApiError. */
 async function send(path: string, init: RequestInit, accept: string): Promise<Response> {
@@ -40,16 +24,12 @@ async function send(path: string, init: RequestInit, accept: string): Promise<Re
       headers: { "Content-Type": "application/json", Accept: accept },
     });
   } catch {
-    throw new ApiError(
-      "network_error",
-      `Can't reach the API at ${API_URL}. Check that the backend is running.`,
-      0,
-    );
+    throw networkError();
   }
   if (!response.ok) {
     // Errors are JSON ({error: {code, message}}) whatever was asked for.
     const body: unknown = await response.json().catch(() => null);
-    throw toApiError(body, response.status);
+    throw errorFromResponse(body, response);
   }
   return response;
 }
@@ -73,6 +53,8 @@ async function requestText(path: string): Promise<string> {
 const runPath = (runId: string): string => `/runs/${encodeURIComponent(runId)}`;
 
 export const httpClient: ScoutClient = {
+  health: (signal) => requestJson<Health>("/health", { signal }),
+
   startRun: (body) =>
     requestJson<RunRecord>("/runs", { method: "POST", body: JSON.stringify(body) }),
 
@@ -93,5 +75,6 @@ export const httpClient: ScoutClient = {
 
   getBriefMarkdown: (runId) => requestText(`${runPath(runId)}/brief.md`),
 
-  streamRun: (runId, handlers) => openRunEventSource(`${API_URL}${runPath(runId)}/stream`, handlers),
+  streamRun: (runId, handlers, options) =>
+    openRunEventSource(`${API_URL}${runPath(runId)}/stream`, handlers, options),
 };

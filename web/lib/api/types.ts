@@ -401,12 +401,22 @@ export interface ApiErrorBody {
   error: { code: string; message: string };
 }
 
+/** GET /health: the API is up (a 503 database_unavailable error when its database isn't). */
+export interface Health {
+  status: "ok";
+  persistence: "postgres" | "memory";
+}
+
 /** Error codes from the contract, plus client-side ones for network/parse failures. */
 export type ApiErrorCode =
   | "validation_error"
   | "invalid_run_state"
   | "run_not_found"
   | "brief_not_ready"
+  | "payload_too_large"
+  | "rate_limited"
+  | "not_found"
+  | "database_unavailable"
   | "internal_error"
   | "network_error"
   | "bad_response"
@@ -416,11 +426,14 @@ export type ApiErrorCode =
 export class ApiError extends Error {
   readonly code: ApiErrorCode;
   readonly status: number; // HTTP status, 0 for network failures
+  /** For a validation_error: the field it is about, e.g. "request" or "answers.1". */
+  readonly field?: string;
 
-  constructor(code: ApiErrorCode, message: string, status: number) {
+  constructor(code: ApiErrorCode, message: string, status: number, field?: string) {
     super(message);
     this.name = "ApiError";
     this.code = code;
     this.status = status;
+    this.field = field;
   }
 }

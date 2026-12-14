@@ -9,6 +9,7 @@ import { EvidenceProvider, type EvidenceFilter } from "@/components/run/evidence
 
 import { RunHeader } from "@/components/run/run-header";
 import { RunLivePanel } from "@/components/run/run-live-panel";
+import { stepsBeforeCurrentExecution } from "@/lib/graph-nodes";
 import { BriefTab } from "@/components/run/tabs/brief-tab";
 import { EvidenceTab } from "@/components/run/tabs/evidence-tab";
 import { HowItWorksTab } from "@/components/run/tabs/how-it-works-tab";
@@ -208,7 +209,8 @@ export function RunDetailView({ runId }: { runId: string }) {
             <RunLivePanel
               runId={run.run_id}
               pausedQuestions={run.status === "awaiting_input" ? run.questions : undefined}
-              pastSteps={detail.timings}
+              // A running run's stream replays its current execution: show only the steps before it.
+              pastSteps={run.status === "running" ? stepsBeforeCurrentExecution(detail.timings) : detail.timings}
               onDone={reload}
             />
           </CardContent>
