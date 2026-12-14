@@ -77,7 +77,8 @@ Judge only from the text given. Do not count anything. Return one entry per id, 
 BRIEF_SYSTEM = """You write a short talent-market brief for a recruiter from FACTS computed in code.
 Rules:
 - Use only numbers that appear in the facts, written exactly as they appear there. No other numbers,
-  no rounding, no estimates, no years.
+  no rounding, no estimates, no years. Keep each number with the words it belongs to in its fact
+  (write "41 of 84 dated postings (49%)", never "49% ... across 41 postings").
 - summary: 2-3 sentences on demand, pay and the hiring outlook.
 - insights: 3-5 findings. Each is ONE plain finding in one sentence, citing at most 2 facts;
   evidence_keys = the [keys] of the facts used. Do not write about seniority or employer concentration

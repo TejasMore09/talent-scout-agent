@@ -31,6 +31,7 @@ from scout.state import (
     MarketBrief,
     MarketStats,
     Outlook,
+    RecencyStats,
     Recommendations,
     RunNotes,
     SentenceFix,
@@ -69,6 +70,13 @@ def fact_confidence(stats: MarketStats, dimension: Dimension, own_count: int | N
     return lowest([level, confidence_for(own_count, "skills" if dimension == "skills" else "demand")[0]])
 
 
+def recency_text(rec: RecencyStats) -> str:
+    """"41 of 84 dated postings (49%) were posted in the last 7 days": count, base and share in one clause,
+    so the writer cannot attach the count to the wrong noun."""
+    dated = rec.le_30d + rec.older          # le_30d already includes the 7- and 14-day buckets
+    return f"{rec.le_7d} of {dated} dated postings ({rec.share_7d:.0%}) were posted in the last 7 days"
+
+
 def brief_facts(stats: MarketStats, country_name: str) -> list[Fact]:
     """The numbers the brief may use, worded by code. Only keys with evidence are kept."""
     demand, pay_level = fact_confidence(stats, "demand"), fact_confidence(stats, "pay")
@@ -84,8 +92,7 @@ def brief_facts(stats: MarketStats, country_name: str) -> list[Fact]:
         facts.append(Fact("excluded_overseas", f"{stats.excluded_overseas} postings were for jobs outside "
                                                f"{country_name} and were excluded", demand))
     rec = stats.recency
-    facts.append(Fact("recency.share_7d", f"{rec.share_7d:.0%} of dated postings were posted in the last 7 days "
-                                          f"({rec.le_7d} postings)", demand))
+    facts.append(Fact("recency.share_7d", recency_text(rec), demand))
     facts.append(Fact("distinct_employers", f"{stats.distinct_employers} different employers are hiring", demand))
     for i, employer in enumerate(stats.top_employers[:3]):
         facts.append(Fact(f"top_employers.{i}.count", f"{employer.name} has {employer.count} postings",

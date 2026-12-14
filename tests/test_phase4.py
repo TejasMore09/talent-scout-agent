@@ -28,6 +28,7 @@ from scout.nodes.analyse import (
 from scout.nodes.brief import (
     brief_facts,
     ground_insight,
+    recency_text,
     seniority_insight,
     validate_brief,
 )
@@ -43,6 +44,7 @@ from scout.state import (
     Outlook,
     Posting,
     PostingAnalysis,
+    RecencyStats,
     Recommendations,
     SearchPlan,
 )
@@ -486,3 +488,10 @@ def test_one_postings_salary_is_not_an_allowed_brief_number() -> None:
     stats = big_stats()
     single = stats.pay.by_posting["p7"].annual
     assert single is not None and single not in allowed_numbers(stats, [])
+
+
+def test_recency_fact_keeps_count_base_and_share_together() -> None:
+    rec = RecencyStats(le_7d=41, le_14d=60, le_30d=80, older=4, unknown_date=3, share_7d=41 / 84)
+    text = recency_text(rec)
+    assert text == "41 of 84 dated postings (49%) were posted in the last 7 days"
+    assert unsupported_numbers(text, [41, 84, 41 / 84]) == []    # every number in it is allowed
