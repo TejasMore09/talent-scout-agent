@@ -7,6 +7,7 @@ web/.env*.local
 # private assignment material - never commit
 .private/
 *.pdf
+!docs/WRITEUP.pdf
 README_FIRST.md
 docs/PROMPTS.md
 commit_msg.txt
