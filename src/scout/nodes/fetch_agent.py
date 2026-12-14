@@ -9,7 +9,7 @@ model can never shrink the search.
 
 from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.prebuilt import ToolNode
 
@@ -26,6 +26,12 @@ TOOL_NODE = ToolNode([tools.search_jobs])
 def tool_rounds(messages: list[BaseMessage]) -> int:
     """How many times the model has asked for tools in this attempt (messages are cleared per attempt)."""
     return sum(1 for m in messages if isinstance(m, AIMessage) and m.tool_calls)
+
+
+def fetched_this_attempt(messages: list[BaseMessage]) -> int:
+    """Raw postings returned by this attempt's tool calls so far (before dedupe)."""
+    return sum(len(m.artifact.get("postings", [])) for m in messages
+               if isinstance(m, ToolMessage) and isinstance(m.artifact, dict))
 
 
 @timed_node("fetch_agent")

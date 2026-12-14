@@ -21,6 +21,7 @@ PINNED = {
     "MAX_TOOL_ROUNDS": "3",
     "LLM_MODEL": "test-model",
     "LLM_FALLBACK_MODEL": "",
+    "LLM_FAST_THINKING_LEVEL": "low",
     "ADZUNA_CACHE_DIR": "",
 }
 

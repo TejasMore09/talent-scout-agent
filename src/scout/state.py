@@ -41,6 +41,13 @@ class ClarityCheck(BaseModel):
     )
 
 
+class RequestUnderstanding(BaseModel):
+    """One LLM answer for understand_request: the parsed request and the clarity verdict together."""
+
+    request: HiringRequest = Field(description="The structured hiring request.")
+    clarity: ClarityCheck = Field(description="Whether the request is specific enough to search.")
+
+
 class SearchPlan(BaseModel):
     """How we will search Adzuna for this request."""
 

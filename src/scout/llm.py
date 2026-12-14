@@ -25,17 +25,21 @@ class LLMUnavailable(Exception):
     """Raised when the LLM cannot be used at all (e.g. no API key configured)."""
 
 
-def get_llm(model: str | None = None) -> ChatGoogleGenerativeAI:
-    """Build the chat model from settings. Few retries and a timeout keep runs fast."""
+def get_llm(model: str | None = None, fast: bool = False) -> ChatGoogleGenerativeAI:
+    """Build the chat model from settings. Few retries and a timeout keep runs fast.
+    `fast` lowers the thinking level (LLM_FAST_THINKING_LEVEL) for calls that need little reasoning."""
     settings = get_settings()
     if settings.google_api_key is None:
         raise LLMUnavailable("GOOGLE_API_KEY is not set")
+    level = settings.llm_fast_thinking_level.strip().lower()
+    thinking = level if fast and level not in ("", "none") else None
     return ChatGoogleGenerativeAI(
         model=model or settings.llm_model,
         api_key=settings.google_api_key,
         temperature=0,
         max_retries=2,
         timeout=30,
+        thinking_level=thinking,
     )
 
 
@@ -49,21 +53,21 @@ def attempt_models() -> list[str]:
     return models
 
 
-async def structured_once(model: str, schema: type[SchemaT], system: str, user: str) -> SchemaT:
+async def structured_once(model: str, schema: type[SchemaT], system: str, user: str, fast: bool = False) -> SchemaT:
     """One attempt to fill `schema` with `model`. Raises on any failure (the caller decides what next)."""
-    runnable = get_llm(model).with_structured_output(schema)
+    runnable = get_llm(model, fast).with_structured_output(schema)
     result = await runnable.ainvoke([SystemMessage(content=system), HumanMessage(content=user)])
     if not isinstance(result, schema):
         raise TypeError(f"malformed output: got {type(result).__name__}")
     return result
 
 
-async def structured_call(schema: type[SchemaT], system: str, user: str) -> SchemaT | None:
+async def structured_call(schema: type[SchemaT], system: str, user: str, fast: bool = False) -> SchemaT | None:
     """Ask the LLM to fill `schema`: retry once, then the fallback model. Returns None (and logs why)
-    instead of raising."""
+    instead of raising. `fast=True` uses the low thinking level (see get_llm)."""
     for attempt, model in enumerate(attempt_models(), start=1):
         try:
-            return await structured_once(model, schema, system, user)
+            return await structured_once(model, schema, system, user, fast)
         except LLMUnavailable as exc:  # no API key: retrying cannot help
             logger.warning("llm_unavailable schema=%s reason=%s", schema.__name__, exc)
             return None
@@ -71,6 +75,7 @@ async def structured_call(schema: type[SchemaT], system: str, user: str) -> Sche
             logger.warning("llm_failed schema=%s attempt=%d model=%s error=%s",
                            schema.__name__, attempt, model, type(exc).__name__)
     return None
+
 
 async def tool_call(system: str, messages: Sequence[BaseMessage], tools: Sequence[BaseTool]) -> AIMessage | None:
     """One tool-calling turn: the model (with `bind_tools`) answers the conversation, possibly with

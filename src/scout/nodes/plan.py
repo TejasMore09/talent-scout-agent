@@ -6,7 +6,7 @@ from scout import llm
 from scout.analysis import strip_seniority_words
 from scout.config import get_settings
 from scout.log_utils import timed_node
-from scout.nodes.clarity import qa_lines
+from scout.nodes.understand import qa_lines
 from scout.prompts import PLAN_SYSTEM, describe_request
 from scout.state import AgentState, HiringRequest, SearchPlan
 

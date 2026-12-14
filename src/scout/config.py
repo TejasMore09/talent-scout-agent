@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     llm_model: str = "gemini-flash-latest"
     llm_fallback_model: str | None = None
     max_llm_concurrency: int = 4    # cap on parallel LLM calls (Send batches)
+    # Thinking level for the high-volume calls (batch analysis, brief, sentence fixes). "low" cuts the
+    # brief's thinking tokens; gemini-3.8-flash rejects "minimal". "none" = the model's default.
+    llm_fast_thinking_level: str = "low"
 
     # Adzuna jobs API
     adzuna_app_id: str | None = None

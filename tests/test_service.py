@@ -66,13 +66,14 @@ def test_clear_request_runs_straight_through(monkeypatch: pytest.MonkeyPatch) ->
         assert "interrupt" not in types
         assert types[-1] == "done"
         assert [e.data["node"] for e in events if e.type == "progress"] == [
-            "intake", "assess_clarity", "plan_search", "fetch_agent", "tools", "fetch_agent", "collect_postings",
-            "analyse_batch", "merge_analysis", "compute_stats", "write_brief", "render",
+            "understand_request", "plan_search", "fetch_agent", "tools", "fetch_agent", "collect_postings",
+            *["analyse_batch"] * 4,   # 50 postings fill the 4 concurrency slots
+            "merge_analysis", "compute_stats", "write_brief", "render",
         ]
         assert len(state["postings"]) == 50          # 2 titles x 25 postings, all kept
         assert state["request"]["raw_text"] == "Software Engineer, Austin"
         assert state["messages"] == []               # tool conversation cleared after collecting
-        assert {t["node"] for t in state["timings"]} >= {"intake", "tools", "collect_postings"}
+        assert {t["node"] for t in state["timings"]} >= {"understand_request", "tools", "collect_postings"}
 
     asyncio.run(scenario())
 
@@ -305,7 +306,7 @@ def test_pay_note_counts_estimates_but_does_not_use_them(monkeypatch: pytest.Mon
 
 
 def test_llm_outage_falls_back_without_crashing(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def no_llm(*_: object) -> None:
+    async def no_llm(*_: object, **__: object) -> None:
         return None
 
     monkeypatch.setattr(llm, "structured_call", no_llm)
@@ -320,7 +321,9 @@ def test_llm_outage_falls_back_without_crashing(monkeypatch: pytest.MonkeyPatch)
         assert state["fetch_log"][0]["fetched_by_code"] == ["Data Analyst"]  # code covered the search
         assert len(state["postings"]) == 25
         nodes = [e.split(":")[0] for e in state["errors"]]
-        assert nodes == ["intake", "assess_clarity", "plan_search", "fetch_agent", "analyse_batch 1/1", "write_brief"]
+        batches = [f"analyse_batch {i}/4" for i in range(1, 5)]          # parallel: any order
+        assert nodes[:3] == ["understand_request", "plan_search", "fetch_agent"]
+        assert sorted(nodes[3:7]) == batches and nodes[7:] == ["write_brief"]
         assert state["relevant_ids"] == [p["id"] for p in state["postings"]]   # fallback: all kept
         assert state["brief"]["hiring_outlook"]["rating"] == state["stats"]["outlook"]["rating"]  # template brief
 

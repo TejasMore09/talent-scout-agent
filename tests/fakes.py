@@ -15,6 +15,7 @@ from scout.state import (
     HiringRequest,
     MarketBrief,
     PostingAnalysis,
+    RequestUnderstanding,
     SearchPlan,
     SentenceFix,
     WiderLocation,
@@ -50,7 +51,7 @@ class ScriptedLLM:
         brief: MarketBrief | None = None,
         fixes: list[str] | None = None,
     ) -> None:
-        self.clarity = list(clarity)   # one verdict per assess_clarity call; the last one repeats
+        self.clarity = list(clarity)   # one verdict per understand_request call; the last one repeats
         self.plan = plan
         self.request = request
         self.broaden_titles = broaden_titles
@@ -61,7 +62,8 @@ class ScriptedLLM:
         self.calls: list[str] = []
         self.prompts: dict[str, list[str]] = {}
 
-    async def __call__(self, schema: type[BaseModel], system: str, user: str) -> BaseModel | None:
+    async def __call__(self, schema: type[BaseModel], system: str, user: str, fast: bool = False
+                       ) -> BaseModel | None:
         self.calls.append(schema.__name__)
         self.prompts.setdefault(schema.__name__, []).append(user)
         if schema is BatchAnalysis:
@@ -76,8 +78,9 @@ class ScriptedLLM:
             BroadenTitles: self.broaden_titles,
             WiderLocation: self.wider,
         }
-        if schema is ClarityCheck:
-            return self.clarity.pop(0) if len(self.clarity) > 1 else self.clarity[0]
+        if schema is RequestUnderstanding:
+            clarity = self.clarity.pop(0) if len(self.clarity) > 1 else self.clarity[0]
+            return RequestUnderstanding(request=self.request, clarity=clarity)
         return answers.get(schema)
 
 

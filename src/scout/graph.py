@@ -2,10 +2,11 @@
 
 Shape:
 
-    START -> intake -> assess_clarity --[route_clarity]--> clarify (interrupt) -> assess_clarity
-                                                     \\--> plan_search -> fetch_agent
-    fetch_agent --[route_tools]--> tools (ToolNode) -> fetch_agent
-                             \\--> collect_postings --[route_enough]--> broaden -> fetch_agent
+    START -> understand_request --[route_clarity]--> clarify (interrupt) -> understand_request
+                                \\--> plan_search -> fetch_agent
+    fetch_agent --[route_tools]--> tools (ToolNode) --[route_after_tools]--> fetch_agent
+                             \\--> collect_postings <-----(target reached)----/
+    collect_postings --[route_enough]--> broaden -> fetch_agent
                                                                   \\--> Send(analyse_batch) x N
     analyse_batch -> merge_analysis -> compute_stats -> write_brief -> render -> END
 
@@ -36,13 +37,12 @@ from scout.nodes.analyse import (
 from scout.nodes.brief import write_brief
 from scout.nodes.broaden import broaden
 from scout.nodes.clarify import clarify
-from scout.nodes.clarity import assess_clarity
 from scout.nodes.collect import collect_postings
-from scout.nodes.fetch_agent import fetch_agent, run_tools, tool_rounds
-from scout.nodes.intake import intake
+from scout.nodes.fetch_agent import fetch_agent, fetched_this_attempt, run_tools, tool_rounds
 from scout.nodes.plan import plan_search
 from scout.nodes.render import render
 from scout.nodes.stats import compute_stats
+from scout.nodes.understand import understand_request
 from scout.state import CHECKPOINT_TYPES, AgentState
 
 MAX_CLARIFY_ROUNDS = 2
@@ -67,6 +67,15 @@ def route_tools(state: AgentState) -> Literal["tools", "collect_postings"]:
     return "collect_postings"
 
 
+def route_after_tools(state: AgentState) -> Literal["fetch_agent", "collect_postings"]:
+    """Back to the model for another round, unless this attempt already fetched the target: then code
+    stops the loop and saves an LLM call that would only say "done"."""
+    plan = state["plan"]
+    if plan is not None and fetched_this_attempt(state["messages"]) >= plan.target_postings:
+        return "collect_postings"
+    return "fetch_agent"
+
+
 def route_enough(state: AgentState) -> Literal["broaden", "merge_analysis"] | list[Send]:
     """Enough postings, or broaden (max MAX_FETCH_RETRIES times)? If enough: one Send per batch."""
     settings = get_settings()
@@ -85,8 +94,7 @@ def default_checkpointer() -> InMemorySaver:
 def build_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
     """Wire nodes and edges. The checkpointer is passed in: in-memory for CLI/tests, Postgres in the API."""
     builder = StateGraph(AgentState)
-    builder.add_node("intake", intake)
-    builder.add_node("assess_clarity", assess_clarity)
+    builder.add_node("understand_request", understand_request)
     builder.add_node("clarify", clarify)
     builder.add_node("plan_search", plan_search)
     builder.add_node("fetch_agent", fetch_agent)
@@ -99,13 +107,12 @@ def build_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
     builder.add_node("write_brief", write_brief)
     builder.add_node("render", render)
 
-    builder.add_edge(START, "intake")
-    builder.add_edge("intake", "assess_clarity")
-    builder.add_conditional_edges("assess_clarity", route_clarity, ["clarify", "plan_search"])
-    builder.add_edge("clarify", "assess_clarity")
+    builder.add_edge(START, "understand_request")
+    builder.add_conditional_edges("understand_request", route_clarity, ["clarify", "plan_search"])
+    builder.add_edge("clarify", "understand_request")
     builder.add_edge("plan_search", "fetch_agent")
     builder.add_conditional_edges("fetch_agent", route_tools, ["tools", "collect_postings"])
-    builder.add_edge("tools", "fetch_agent")
+    builder.add_conditional_edges("tools", route_after_tools, ["fetch_agent", "collect_postings"])
     builder.add_conditional_edges("collect_postings", route_enough, ["broaden", "analyse_batch", "merge_analysis"])
     builder.add_edge("broaden", "fetch_agent")
     builder.add_edge("analyse_batch", "merge_analysis")

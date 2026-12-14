@@ -2,7 +2,7 @@ from typing import Any
 
 from scout.graph import route_clarity
 from scout.nodes.clarify import normalise_answers
-from scout.nodes.intake import split_request
+from scout.nodes.understand import split_request
 from scout.state import ClarityCheck
 
 
@@ -68,5 +68,6 @@ def test_route_enough_counts_kept_postings() -> None:
     state = {"postings": kept_12, "fetch_attempt": 3, "plan": None, "request": HiringRequest(role="Data Analyst"),
              "fetch_log": []}
     sends = route_enough(state)
-    assert isinstance(sends, list) and [s.node for s in sends] == ["analyse_batch"]   # 12 < BATCH_SIZE
+    # 12 kept postings: one batch would do, but 3 batches of 4 fill the parallel slots (MIN_BATCH 5 caps it)
+    assert isinstance(sends, list) and [s.node for s in sends] == ["analyse_batch"] * 3
     assert route_enough({**state, "postings": []}) == "merge_analysis"             # nothing to analyse

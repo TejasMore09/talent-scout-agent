@@ -30,8 +30,7 @@ EventType = Literal["progress", "interrupt", "brief", "error", "done"]
 
 # What each node's completion means, for the live progress timeline.
 PROGRESS_LABELS: dict[str, str] = {
-    "intake": "Request parsed",
-    "assess_clarity": "Clarity checked",
+    "understand_request": "Request understood",
     "clarify": "Answers recorded",
     "plan_search": "Search planned",
     "fetch_agent": "Choosing searches",

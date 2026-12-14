@@ -37,10 +37,18 @@ class BatchInput(TypedDict):
     country_code: str                # the requested country, for the overseas judgement
 
 
-def make_batches(postings: list[Posting], size: int) -> list[list[Posting]]:
+MIN_BATCH = 5  # below this, a call's fixed overhead (~1.5 s) outweighs the parallelism gained
+
+
+def make_batches(postings: list[Posting], size: int, slots: int = 1) -> list[list[Posting]]:
     """At most `size` postings per batch, balanced: 61 postings at size 25 -> 21, 20, 20 (not 25, 25, 11),
-    so parallel batches finish at about the same time."""
+    so parallel batches finish at about the same time.
+
+    `slots` is how many batches run at once (MAX_LLM_CONCURRENCY). A batch's time grows with its size, so
+    every wave is filled: 74 postings with 4 slots -> 4 batches of 18-19 (not 3 of 25), one wave."""
     count = -(-len(postings) // size)  # ceiling division
+    waves = -(-count // max(1, slots))
+    count = max(count, min(waves * slots, -(-len(postings) // MIN_BATCH)))
     base, extra = divmod(len(postings), count) if count else (0, 0)
     batches, start = [], 0
     for i in range(count):
@@ -68,14 +76,16 @@ def titles_searched(state: AgentState) -> list[str]:
 
 
 def fan_out_batches(state: AgentState) -> list[Send] | Literal["merge_analysis"]:
-    """One Send per batch of BATCH_SIZE kept postings; straight to merge if there are none."""
+    """One Send per batch (at most BATCH_SIZE kept postings, filling MAX_LLM_CONCURRENCY slots);
+    straight to merge if there are none."""
     postings = state["postings"]
     if not postings:
         return "merge_analysis"
     plan = state["plan"]
     role = requested_role(state)
-    country = plan.country_code if plan else get_settings().adzuna_default_country
-    batches = make_batches(postings, max(1, get_settings().batch_size))
+    settings = get_settings()
+    country = plan.country_code if plan else settings.adzuna_default_country
+    batches = make_batches(postings, max(1, settings.batch_size), settings.max_llm_concurrency)
     searched = titles_searched(state)
     return [
         Send("analyse_batch", BatchInput(postings=batch, index=i, count=len(batches), role=role,
@@ -119,6 +129,7 @@ async def analyse_batch(state: BatchInput) -> dict[str, Any]:
         BatchAnalysis,
         BATCH_ANALYSIS_SYSTEM.format(country=country),
         batch_postings_text(batch["role"], batch["titles_searched"], batch_rows(postings)),
+        fast=True,
     )
     analyses = match_answers(postings, result)
     by_llm = sum(1 for a in analyses if a.source == "llm")

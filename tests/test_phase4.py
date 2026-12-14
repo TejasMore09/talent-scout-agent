@@ -98,7 +98,7 @@ def test_batches_are_balanced_and_capped() -> None:
 
 
 def test_fan_out_sends_one_batch_per_slice(settings_env: Any) -> None:
-    settings_env(BATCH_SIZE="10")
+    settings_env(BATCH_SIZE="10", MAX_LLM_CONCURRENCY="1")
     postings = [posting(str(i)) for i in range(25)]
     plan = SearchPlan(title_variants=["Data Analyst"], location="Bangalore", country_code="in")
     sends = fan_out_batches({"postings": postings, "plan": plan, "request": HiringRequest(role="Data Analyst"),
@@ -107,6 +107,18 @@ def test_fan_out_sends_one_batch_per_slice(settings_env: Any) -> None:
     assert [s.arg["index"] for s in sends] == [1, 2, 3] and {s.arg["count"] for s in sends} == {3}
     assert [p.id for s in sends for p in s.arg["postings"]] == [p.id for p in postings]
     assert sends[0].arg["country_code"] == "in" and sends[0].arg["role"] == "Data Analyst"
+
+
+@pytest.mark.parametrize(("total", "slots", "sizes"), [
+    (74, 4, [19, 19, 18, 18]),      # one wave: 4 batches of ~19, not 3 of 25 (the slowest batch sets the pace)
+    (101, 4, [13] * 5 + [12] * 3),  # 5 batches of <= 25 need 2 waves anyway: fill both
+    (21, 4, [6, 5, 5, 5]),
+    (12, 4, [4, 4, 4]),             # never below MIN_BATCH-sized batches just to fill slots
+    (61, 1, [21, 20, 20]),          # one slot: only the size cap applies
+])
+def test_batches_fill_every_concurrency_slot(total: int, slots: int, sizes: list[int]) -> None:
+    batches = make_batches([posting(str(i)) for i in range(total)], 25, slots)
+    assert [len(b) for b in batches] == sizes
 
 
 def test_missing_and_unknown_ids_in_llm_answer() -> None:
@@ -118,7 +130,7 @@ def test_missing_and_unknown_ids_in_llm_answer() -> None:
 
 
 def test_batch_llm_failure_falls_back_and_logs(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def no_llm(*_: Any) -> None:
+    async def no_llm(*_: Any, **__: Any) -> None:
         return None
 
     monkeypatch.setattr(llm, "structured_call", no_llm)
@@ -140,7 +152,8 @@ def test_service_caps_parallel_batches(monkeypatch: pytest.MonkeyPatch, settings
                            HiringRequest(role="Data Analyst", location="Bangalore"))
     running, peak = 0, 0
 
-    async def structured_call(schema: type[BaseModel], system: str, user: str) -> BaseModel | None:
+    async def structured_call(schema: type[BaseModel], system: str, user: str, fast: bool = False
+                              ) -> BaseModel | None:
         nonlocal running, peak
         if schema is not BatchAnalysis:
             return await scripted(schema, system, user)
@@ -343,7 +356,7 @@ def test_failing_sentence_is_regenerated_once_then_dropped(monkeypatch: pytest.M
 
 
 def test_outlook_reason_falls_back_to_basis_when_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def no_llm(*_: Any) -> None:
+    async def no_llm(*_: Any, **__: Any) -> None:
         return None
 
     monkeypatch.setattr(llm, "structured_call", no_llm)
@@ -360,7 +373,7 @@ def test_structured_call_retries_then_uses_fallback_model(monkeypatch: pytest.Mo
     settings_env(LLM_MODEL="main-model", LLM_FALLBACK_MODEL="backup-model")
     tried: list[str] = []
 
-    async def once(model: str, schema: type[BaseModel], system: str, user: str) -> BaseModel:
+    async def once(model: str, schema: type[BaseModel], system: str, user: str, fast: bool = False) -> BaseModel:
         tried.append(model)
         if model == "main-model":
             raise ValueError("malformed output")
@@ -380,7 +393,8 @@ def welder_batch(user: str) -> BatchAnalysis:
     return BatchAnalysis(postings=[
         PostingAnalysis(id=pid, relevant=n % 5 != 4, overseas=n % 3 == 0,
                         seniority_level="junior" if n % 10 < 2 else "mid", skills=["TIG", "mig welding"])
-        for n, pid in enumerate(batch_ids(user))
+        for pid in batch_ids(user)
+        for n in [int(pid.rsplit("-", 1)[1])]   # keyed on the posting, so batching cannot change the counts
     ])
 
 

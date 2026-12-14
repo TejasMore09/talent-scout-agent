@@ -230,7 +230,7 @@ def template_brief(stats: MarketStats, facts: list[Fact]) -> MarketBrief:
 
 async def fix_sentence(sentence: str, facts_text: str) -> str:
     result = await llm.structured_call(SentenceFix, SENTENCE_FIX_SYSTEM,
-                                       f"FACTS:\n{facts_text}\n\nSentence:\n{sentence}")
+                                       f"FACTS:\n{facts_text}\n\nSentence:\n{sentence}", fast=True)
     return result.sentence.strip() if result else ""
 
 
@@ -322,7 +322,8 @@ async def write_brief(state: AgentState) -> dict[str, Any]:
         return {"errors": ["write_brief: no stats to write a brief from"]}
     role, location, country_name = place(state)
     facts = brief_facts(stats, country_name)
-    draft = await llm.structured_call(MarketBrief, BRIEF_SYSTEM, brief_prompt(role, location, stats, facts))
+    draft = await llm.structured_call(MarketBrief, BRIEF_SYSTEM, brief_prompt(role, location, stats, facts),
+                                      fast=True)
     log: list[str] = []
     if draft is None:
         log.append("write_brief: LLM gave no brief; wrote a template brief from the facts")
