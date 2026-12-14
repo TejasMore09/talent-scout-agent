@@ -1,0 +1,45 @@
+# Render Blueprint for the API (Dashboard → New → Blueprint). See DEPLOY.md.
+# Python version: from .python-version. uv: Render adds it because uv.lock is present.
+services:
+  - type: web
+    name: talent-scout-api
+    runtime: python
+    region: singapore
+    plan: free
+    numInstances: 1                 # one instance: runs execute in-process (one runner per run_id)
+    autoDeployTrigger: checksPass   # deploy a commit on main only after GitHub Actions CI passes
+    buildCommand: uv sync --frozen --no-dev
+    # `uv run` executes inside the project's .venv, where uvicorn was installed by the build.
+    startCommand: uv run --frozen --no-dev uvicorn scout.api.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      # Secrets and deployment-specific values: Render asks for these when the Blueprint is created.
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: ADZUNA_APP_ID
+        sync: false
+      - key: ADZUNA_APP_KEY
+        sync: false
+      - key: DATABASE_URL          # Neon connection string (direct or pooled both work)
+        sync: false
+      - key: WEB_ORIGIN            # the Vercel production URL, e.g. https://talent-scout.vercel.app
+        sync: false
+      # Non-secret settings (defaults in src/scout/config.py; listed here so the deploy is explicit).
+      - key: LLM_MODEL
+        value: gemini-flash-latest
+      - key: LLM_FAST_THINKING_LEVEL
+        value: low
+      - key: BATCH_SIZE
+        value: "25"
+      - key: MAX_LLM_CONCURRENCY
+        value: "4"
+      - key: FETCH_AGENT_TIMEOUT_SECONDS
+        value: "10"
+      - key: RATE_LIMIT_RUNS
+        value: "10"
+      - key: RATE_LIMIT_WINDOW_SECONDS
+        value: "600"
+      - key: TRUSTED_PROXY_HOPS    # Render's proxy appends the client IP to X-Forwarded-For
+        value: "1"
+      - key: LOG_LEVEL
+        value: INFO

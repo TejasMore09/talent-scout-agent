@@ -185,6 +185,18 @@ def test_two_streams_share_one_runner(clear_run: None, monkeypatch: pytest.Monke
     run(scenario)
 
 
+def test_stream_is_not_buffered_or_compressed(clear_run: None) -> None:
+    """Render's proxy must pass events through as they happen, not hold them until the stream ends."""
+    async def scenario() -> None:
+        async with client_for(World()) as client:
+            response = await stream(client, await start(client), **{"Accept-Encoding": "gzip"})
+            assert response.headers["x-accel-buffering"] == "no"
+            assert "no-cache" in response.headers["cache-control"]
+            assert "content-encoding" not in response.headers
+
+    run(scenario)
+
+
 def test_replay_and_last_event_id(clear_run: None) -> None:
     async def scenario() -> None:
         async with client_for(World()) as client:
