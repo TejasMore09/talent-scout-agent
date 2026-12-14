@@ -22,25 +22,26 @@ interface DiagramNode {
 
 /** START, END and the graph's nodes, placed on a 3-column grid. */
 const DIAGRAM_NODES: DiagramNode[] = [
-  { id: "intake", column: "main", row: 1 },
-  { id: "assess_clarity", column: "main", row: 2 },
-  { id: "clarify", column: "right", row: 2 },
-  { id: "plan_search", column: "main", row: 3 },
-  { id: "fetch_agent", column: "main", row: 4 },
-  { id: "tools", column: "right", row: 4 },
-  { id: "collect_postings", column: "main", row: 5 },
-  { id: "broaden", column: "left", row: 5 },
-  { id: "analyse_batch", column: "main", row: 6 },
-  { id: "merge_analysis", column: "main", row: 7 },
-  { id: "compute_stats", column: "main", row: 8 },
-  { id: "write_brief", column: "main", row: 9 },
-  { id: "render", column: "main", row: 10 },
+  { id: "understand_request", column: "main", row: 1 },
+  { id: "clarify", column: "right", row: 1 },
+  { id: "plan_search", column: "main", row: 2 },
+  { id: "fetch_agent", column: "main", row: 3 },
+  { id: "tools", column: "right", row: 3 },
+  { id: "collect_postings", column: "main", row: 4 },
+  { id: "broaden", column: "left", row: 4 },
+  { id: "analyse_batch", column: "main", row: 5 },
+  { id: "merge_analysis", column: "main", row: 6 },
+  { id: "compute_stats", column: "main", row: 7 },
+  { id: "write_brief", column: "main", row: 8 },
+  { id: "render", column: "main", row: 9 },
 ];
+
+const END_ROW = 10;
 
 /** Bounding box of a node, by id (START/END are pseudo-nodes in the main column). */
 function box(id: string): { x: number; y: number; width: number; height: number } {
   if (id === "START" || id === "END") {
-    const row = id === "START" ? 0 : 11;
+    const row = id === "START" ? 0 : END_ROW;
     return { x: COLUMN_X.main - 40, y: rowY(row) + 6, width: 80, height: 28 };
   }
   const node = DIAGRAM_NODES.find((item) => item.id === id);
@@ -88,26 +89,33 @@ function across(from: string, to: string, offset: number, label?: string, condit
 }
 
 const EDGES: DiagramEdge[] = [
-  down("START", "intake"),
-  down("intake", "assess_clarity"),
-  across("assess_clarity", "clarify", -7, "unclear", true),
-  across("clarify", "assess_clarity", 7, "answers"),
-  down("assess_clarity", "plan_search", "clear", true),
+  down("START", "understand_request"),
+  across("understand_request", "clarify", -7, "unclear", true),
+  across("clarify", "understand_request", 7, "answers"),
+  down("understand_request", "plan_search", "clear", true),
   down("plan_search", "fetch_agent"),
-  across("fetch_agent", "tools", -7, "tool call"),
-  across("tools", "fetch_agent", 7, "postings"),
-  down("fetch_agent", "collect_postings"),
+  across("fetch_agent", "tools", -7, "tool call", true),
+  across("tools", "fetch_agent", 7, "more", true),
+  {
+    // tools → collect_postings once this attempt fetched the target (code stops the loop)
+    path: `M ${COLUMN_X.right} ${box("tools").y + NODE_HEIGHT} L ${COLUMN_X.right} ${rowY(4) + NODE_HEIGHT / 2} L ${box("collect_postings").x + NODE_WIDTH.main} ${rowY(4) + NODE_HEIGHT / 2}`,
+    label: "target reached",
+    labelAt: [COLUMN_X.right + 6, rowY(4) - 6],
+    labelAnchor: "start",
+    conditional: true,
+  },
+  { ...down("fetch_agent", "collect_postings", "done", true), labelAt: [COLUMN_X.main - 8, rowY(4) - 9], labelAnchor: "end" },
   across("collect_postings", "broaden", 0, "too few", true),
   {
     // broaden → back up to fetch_agent (retry with a wider search)
-    path: `M ${COLUMN_X.left} ${box("broaden").y} L ${COLUMN_X.left} ${rowY(4) + NODE_HEIGHT / 2} L ${box("fetch_agent").x} ${rowY(4) + NODE_HEIGHT / 2}`,
+    path: `M ${COLUMN_X.left} ${box("broaden").y} L ${COLUMN_X.left} ${rowY(3) + NODE_HEIGHT / 2} L ${box("fetch_agent").x} ${rowY(3) + NODE_HEIGHT / 2}`,
     label: "retry (max 2)",
-    labelAt: [COLUMN_X.left - 4, rowY(4) + NODE_HEIGHT / 2 - 6],
+    labelAt: [COLUMN_X.left - 4, rowY(3) + NODE_HEIGHT / 2 - 6],
   },
   {
     // Label on the left, clear of the stacked batch boxes on the right.
     ...down("collect_postings", "analyse_batch", "enough · Send ×N", true),
-    labelAt: [COLUMN_X.main - 8, rowY(6) - 9],
+    labelAt: [COLUMN_X.main - 8, rowY(5) - 9],
     labelAnchor: "end",
   },
   down("analyse_batch", "merge_analysis"),
@@ -125,7 +133,7 @@ const KIND_STYLE: Record<NodeKind, { fill: string; stroke: string; name: string 
 };
 
 const VIEW_WIDTH = 680;
-const VIEW_HEIGHT = rowY(11) + 44;
+const VIEW_HEIGHT = rowY(END_ROW) + 44;
 
 function GraphDiagram({ executed }: { executed: ReadonlySet<string> }) {
   const showRunPath = executed.size > 0;

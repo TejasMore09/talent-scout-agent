@@ -13,16 +13,16 @@ export interface GraphNodeInfo {
 }
 
 export const GRAPH_NODES: Record<string, GraphNodeInfo> = {
-  intake: { label: "Intake", kind: "llm", description: "Parses the request into role, location, seniority and currency." },
-  assess_clarity: {
-    label: "Assess clarity",
+  understand_request: {
+    label: "Understand request",
     kind: "llm",
-    description: "Decides whether the request is clear enough; if not, drafts up to 3 questions.",
+    description:
+      "One call parses the request (role, location, seniority, currency) and judges whether it is clear enough; if not, drafts up to 3 questions. Runs again after each round of answers.",
   },
   clarify: {
     label: "Clarify",
     kind: "interrupt",
-    description: "Pauses the run with interrupt() until you answer (max 2 rounds), then re-checks.",
+    description: "Pauses the run with interrupt() until you answer (max 2 rounds), then goes back to understand the request.",
   },
   plan_search: {
     label: "Plan search",
@@ -32,7 +32,8 @@ export const GRAPH_NODES: Record<string, GraphNodeInfo> = {
   fetch_agent: {
     label: "Fetch agent",
     kind: "llm",
-    description: "Calls the Adzuna search tool (bind_tools); pages are fetched concurrently.",
+    description:
+      "Calls the Adzuna search tool (bind_tools); pages are fetched concurrently. Code stops the loop once the target is fetched.",
   },
   tools: { label: "Tools", kind: "tool", description: "ToolNode runs the search_jobs tool against the Adzuna API." },
   collect_postings: {
