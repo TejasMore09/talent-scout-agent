@@ -25,6 +25,7 @@ const DIAGRAM_NODES: DiagramNode[] = [
   { id: "understand_request", column: "main", row: 1 },
   { id: "clarify", column: "right", row: 1 },
   { id: "plan_search", column: "main", row: 2 },
+  { id: "review_plan", column: "left", row: 2 },
   { id: "fetch_agent", column: "main", row: 3 },
   { id: "tools", column: "right", row: 3 },
   { id: "collect_postings", column: "main", row: 4 },
@@ -93,7 +94,15 @@ const EDGES: DiagramEdge[] = [
   across("understand_request", "clarify", -7, "unclear", true),
   across("clarify", "understand_request", 7, "answers"),
   down("understand_request", "plan_search", "clear", true),
-  down("plan_search", "fetch_agent"),
+  across("plan_search", "review_plan", 0, "review on", true),
+  {
+    // review_plan → fetch_agent once the plan is approved or edited; runs beside broaden's retry arrow
+    path: `M ${box("review_plan").x + NODE_WIDTH.side - 30} ${box("review_plan").y + NODE_HEIGHT} L ${box("review_plan").x + NODE_WIDTH.side - 30} ${rowY(3) + NODE_HEIGHT / 2 - 8} L ${box("fetch_agent").x} ${rowY(3) + NODE_HEIGHT / 2 - 8}`,
+    label: "approved / edited",
+    labelAt: [box("review_plan").x + NODE_WIDTH.side - 26, rowY(2) + NODE_HEIGHT + 16],
+    labelAnchor: "start",
+  },
+  down("plan_search", "fetch_agent", "default", true),
   across("fetch_agent", "tools", -7, "tool call", true),
   across("tools", "fetch_agent", 7, "more", true),
   {
@@ -147,7 +156,8 @@ function GraphDiagram({ executed }: { executed: ReadonlySet<string> }) {
     >
       <title id="graph-title">Agent graph</title>
       <desc id="graph-desc">
-        Intake, clarity check with an optional clarifying pause, search planning, fetching postings with a tool
+        Intake, clarity check with an optional clarifying pause, search planning with an optional plan review pause,
+        fetching postings with a tool
         (broadening the search up to twice if too few), parallel batch analysis, stats, brief writing and rendering.
       </desc>
       <defs>
