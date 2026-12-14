@@ -24,7 +24,9 @@ from scout.config import (
 from scout.state import (
     Confidence,
     ConfidenceLevels,
+    EmployerConcentration,
     EmployerCount,
+    Funnel,
     FxConversion,
     MarketStats,
     OutlookAssessment,
@@ -516,8 +518,9 @@ def outlook_rating(kept: int, share_7d: float, distinct_employers: int, pay_spre
     rating = next(r for r, (low, high) in RATING_BANDS.items() if low <= total <= high)
     limited = kept < LIMITED_POSTINGS or country_fallback
     if not limited:
+        spread = f"P75 is {pay_spread:.2f}x P25" if pay_spread is not None else "no pay spread (too little pay data)"
         basis = (f"{total}/7 demand points: {kept} postings, {share_7d:.0%} posted in the last 7 days, "
-                 f"{distinct_employers} employers, pay spread {pay_spread if pay_spread is not None else 'n/a'}")
+                 f"{distinct_employers} employers, {spread}")
     elif broadened or country_fallback:
         rating = "Hard to fill"
         where = " (country-wide postings used as a proxy)" if country_fallback else ""
@@ -661,6 +664,70 @@ def merge_skill_aliases(analyses: list[PostingAnalysis]) -> list[PostingAnalysis
     return merged
 
 
+# Skills that are too vague to act on unless a specific tool is named (they are dropped).
+VAGUE_SKILLS = frozenset({
+    "ai", "artificial intelligence", "reporting", "reports", "analytics", "analysis", "cloud", "cloud computing",
+    "communication", "communication skills", "problem solving", "problem-solving", "teamwork", "team player",
+    "leadership", "stakeholder management", "attention to detail", "time management", "critical thinking",
+    "interpersonal skills", "multitasking", "computer skills", "technical skills", "documentation", "research",
+    "presentation skills", "collaboration", "adaptability", "self-motivated", "it", "technology", "programming",
+    "coding", "software", "data", "management",
+})
+# Words that only qualify a skill ("strong SQL", "advanced Excel") and never make it concrete.
+SKILL_MODIFIERS = frozenset({"skills", "skill", "knowledge", "experience", "basic", "advanced", "strong", "good",
+                             "excellent", "proficiency", "expertise", "domain", "industry", "work"})
+# Role words that mean the same work: "Software Development" restates "Software Engineer".
+ROLE_SYNONYMS: dict[str, frozenset[str]] = {
+    "engineer": frozenset({"development", "developer", "programming", "coding", "engineering"}),
+    "developer": frozenset({"development", "engineer", "engineering", "programming", "coding"}),
+}
+
+
+def _same_word(a: str, b: str) -> bool:
+    """Same word up to its ending: "welder"~"welding", "analyst"~"analytics" (both 6+ letters, same first 4),
+    or a plural. Short words must match exactly, so "data" never matches "database"."""
+    if a == b or a in (f"{b}s", f"{b}es") or b in (f"{a}s", f"{a}es"):
+        return True
+    return len(a) >= 6 and len(b) >= 6 and a[:4] == b[:4]
+
+
+def role_words(titles: Iterable[str]) -> set[str]:
+    """Words of the searched titles (no seniority or work-mode words), plus same-work synonyms."""
+    words = {w for title in titles for w in tokens(title)
+             if w not in SENIORITY_WORDS | WORK_MODE_WORDS | STOP_WORDS}
+    for word in list(words):
+        words |= ROLE_SYNONYMS.get(word, frozenset())
+    return words
+
+
+def restates_role(skill: str, words: set[str]) -> bool:
+    """True if every word of the skill is a role word: "Data Analytics" for a Data Analyst, "Welding" for a
+    Welder. "TIG welding" or "Power BI" name something concrete, so they are kept."""
+    skill_words = [w for w in tokens(skill) if w not in STOP_WORDS | SKILL_MODIFIERS]
+    return bool(skill_words) and all(any(_same_word(w, r) for r in words) for w in skill_words)
+
+
+def is_vague_skill(skill: str) -> bool:
+    return skill_key(skill) in VAGUE_SKILLS
+
+
+def filter_skills(analyses: list[PostingAnalysis], titles: Iterable[str]
+                  ) -> tuple[list[PostingAnalysis], list[str]]:
+    """Keep concrete skills only. Returns (analyses with filtered skills, names dropped, most common first)."""
+    words = role_words(titles)
+    dropped: Counter[str] = Counter()
+    kept = []
+    for item in analyses:
+        keep = []
+        for skill in item.skills:
+            if restates_role(skill, words) or is_vague_skill(skill):
+                dropped[skill] += 1
+            else:
+                keep.append(skill)
+        kept.append(item.model_copy(update={"skills": keep}))
+    return kept, [name for name, _ in dropped.most_common()]
+
+
 def skill_stats(postings: list[Posting], analysis: Mapping[str, PostingAnalysis], ev: Evidence,
                 top_n: int = 10) -> tuple[list[SkillCount], int]:
     """(top skills with counts, postings with at least one skill). Counted once per posting."""
@@ -673,12 +740,20 @@ def skill_stats(postings: list[Posting], analysis: Mapping[str, PostingAnalysis]
         with_skills.append(posting.id)
         for skill in dict.fromkeys(item.skills):
             by_skill.setdefault(skill, []).append(posting.id)
-    ranked = sorted(by_skill.items(), key=lambda kv: (-len(kv[1]), kv[0].lower()))[:top_n]
+    employer_of = {p.id: employer_key(p.company) if p.company and p.company.strip() else "(unknown)"
+                   for p in postings}
+
+    def employers(ids: list[str]) -> int:
+        return len({employer_of[pid] for pid in ids})
+
+    # Ranked by distinct employers first: one employer's 12 ads must not make the "top skill".
+    ranked = sorted(by_skill.items(), key=lambda kv: (-employers(kv[1]), -len(kv[1]), kv[0].lower()))[:top_n]
     total = len(postings)
     top = []
     for i, (skill, ids) in enumerate(ranked):
         count = ev.count(f"skills.{i}.count", ids)
         top.append(SkillCount(skill=skill, count=count,
+                              employers=ev.value(f"skills.{i}.employers", employers(ids), ids),
                               share=ev.value(f"skills.{i}.share", round(count / total, 4), ids),
                               posting_ids=ids))
     return top, ev.count("postings_with_skills", with_skills)
@@ -706,6 +781,21 @@ def seniority_stats(postings: list[Posting], analysis: Mapping[str, PostingAnaly
         matched=ev.count("seniority.matched", matched),
         share_requested=ev.value("seniority.share_requested", share, matched) if matched else 0.0,
     )
+
+
+# --- Employer concentration -------------------------------------------------------------------
+
+CONCENTRATION_SHARE = 0.20  # one employer above this share of relevant postings skews every count
+
+
+def employer_concentration(top: list[EmployerCount], relevant: int, ev: Evidence) -> EmployerConcentration | None:
+    """The top employer, if it posted more than 20% of the relevant postings."""
+    if not top or not relevant or top[0].count / relevant <= CONCENTRATION_SHARE:
+        return None
+    lead = top[0]
+    share = round(lead.count / relevant, 4)
+    return EmployerConcentration(name=lead.name, count=ev.count("employer_concentration.count", lead.posting_ids),
+                                 share=ev.value("employer_concentration.share", share, lead.posting_ids))
 
 
 # --- Recommendations ------------------------------------------------------------------------
@@ -767,16 +857,25 @@ def recommendation_stats(postings: list[Posting], pay: PayStats, pay_confidence:
 # --- All stats ---------------------------------------------------------------------
 
 
+def funnel_line(funnel: Funnel) -> str:
+    """The one funnel every count in the brief comes from."""
+    return (f"{funnel.fetched} fetched → {funnel.unique} unique → {funnel.after_title_filter} after title filter → "
+            f"{funnel.analysed} analysed → {funnel.relevant} relevant (excluded: {funnel.excluded_overseas} overseas, "
+            f"{funnel.excluded_not_relevant} not relevant)")
+
+
 def build_stats(postings: list[Posting], country: str, requested_currency: str | None, as_of: datetime,
                 fetch_attempt: int, country_fallback: bool, postings_fetched: int,
                 analysis: Mapping[str, PostingAnalysis] | None = None,
-                requested_seniority: str | None = None) -> MarketStats:
+                requested_seniority: str | None = None, postings_unique: int | None = None) -> MarketStats:
     """Every number for the brief, each with the posting ids behind it (MarketStats.evidence).
 
     With `analysis` (Phase 4), overseas and not-relevant postings are excluded from every stat
     and counted; without it, all kept postings are used.
     """
     ev = Evidence()
+    kept_ids = [p.id for p in postings]
+    analysed_ids = [p.id for p in postings if analysis is not None and p.id in analysis]
     postings, overseas, unrelated = split_by_relevance(postings, analysis)
     all_ids = [p.id for p in postings]
     relevant = ev.count("postings_relevant", all_ids)
@@ -808,6 +907,16 @@ def build_stats(postings: list[Posting], country: str, requested_currency: str |
         outlook=outlook,
         excluded_overseas=ev.count("excluded_overseas", overseas),
         excluded_not_relevant=ev.count("excluded_not_relevant", unrelated),
+        funnel=Funnel(
+            fetched=postings_fetched,
+            unique=postings_unique if postings_unique is not None else len(kept_ids),
+            after_title_filter=ev.count("funnel.after_title_filter", kept_ids),
+            analysed=ev.count("funnel.analysed", analysed_ids),
+            relevant=ev.count("funnel.relevant", all_ids),
+            excluded_overseas=ev.count("funnel.excluded_overseas", overseas),
+            excluded_not_relevant=ev.count("funnel.excluded_not_relevant", unrelated),
+        ),
+        employer_concentration=employer_concentration(top, relevant, ev),
         skills=skills, postings_with_skills=with_skills,
         seniority=seniority_stats(postings, analysis or {}, requested_seniority, ev),
         recommendation=recommendation_stats(postings, pay, pay_level, skills, ev),

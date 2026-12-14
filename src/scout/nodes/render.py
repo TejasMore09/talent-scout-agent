@@ -8,6 +8,7 @@ from typing import Any
 
 from pydantic_core import to_jsonable_python
 
+from scout.analysis import funnel_line
 from scout.log_utils import timed_node
 from scout.state import AgentState, MarketBrief, MarketStats, Posting
 
@@ -20,19 +21,18 @@ def money(amount: float | None, currency: str) -> str:
 
 def key_numbers(stats: MarketStats) -> list[str]:
     pay, rec = stats.pay, stats.recency
+    funnel = funnel_line(stats.funnel) if stats.funnel else f"{stats.postings_relevant} relevant"
+    spread = f"P75 is {pay.spread:.2f}x P25" if pay.spread is not None else "n/a"
     rows: list[tuple[str, str, str]] = [
-        ("Relevant postings", f"{stats.postings_relevant} (of {stats.postings_fetched} fetched)",
-         stats.confidence.demand),
+        ("Postings funnel", funnel, stats.confidence.demand),
         ("Posted in the last 7 days", f"{rec.le_7d} ({rec.share_7d:.0%} of dated postings)", stats.confidence.demand),
         ("Distinct employers", str(stats.distinct_employers), stats.confidence.demand),
         ("Median pay (annual)", money(pay.median, pay.currency), stats.confidence.pay),
         ("Pay P25-P75", f"{money(pay.p25, pay.currency)} – {money(pay.p75, pay.currency)}", stats.confidence.pay),
+        ("Pay spread", spread, stats.confidence.pay),
         ("Postings disclosing pay", (f"{pay.disclosed_count} ({pay.disclosure_share:.0%}); "
                                      f"{pay.predicted_only_count} Adzuna estimates not used"), stats.confidence.pay),
     ]
-    if stats.excluded_overseas or stats.excluded_not_relevant:
-        excluded = f"{stats.excluded_overseas} overseas, {stats.excluded_not_relevant} not relevant"
-        rows.append(("Excluded", excluded, "-"))
     return ["| Metric | Value | Confidence |", "|---|---|---|", *(f"| {a} | {b} | {c} |" for a, b, c in rows)]
 
 
@@ -54,8 +54,9 @@ def render_markdown(brief: MarketBrief, stats: MarketStats | None, postings: lis
     if stats is not None:
         out += ["## Key numbers", "", *key_numbers(stats), ""]
         if stats.skills:
-            out += ["## Top skills", "", "| Skill | Postings | Share |", "|---|---|---|"]
-            out += [f"| {s.skill} | {s.count} | {s.share:.0%} |" for s in stats.skills]
+            out += ["## Top skills (ranked by employers asking)", "",
+                    "| Skill | Postings | Employers | Share |", "|---|---|---|---|"]
+            out += [f"| {s.skill} | {s.count} | {s.employers} | {s.share:.0%} |" for s in stats.skills]
             out += [""]
         if stats.top_employers:
             out += ["## Top employers", ""]
@@ -70,9 +71,9 @@ def render_markdown(brief: MarketBrief, stats: MarketStats | None, postings: lis
         out += [""]
 
     notes = brief.run_notes
-    out += ["## Run notes", "",
-            (f"- Postings: {notes.postings_fetched} fetched, {notes.postings_relevant} relevant; "
-             f"fetch attempts: {notes.fetch_attempts}")]
+    postings_line = (funnel_line(stats.funnel) if stats is not None and stats.funnel is not None
+                     else f"{notes.postings_fetched} fetched, {notes.postings_relevant} relevant")
+    out += ["## Run notes", "", f"- Postings: {postings_line}; fetch attempts: {notes.fetch_attempts}"]
     out += [f"- Asked: {q} / Answer: {a or '(no answer)'}"
             for q, a in zip(notes.questions_asked, notes.answers_given, strict=False)]
     out += [f"- Assumption: {a}" for a in notes.assumptions]

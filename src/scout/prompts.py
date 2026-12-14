@@ -61,7 +61,9 @@ BATCH_ANALYSIS_SYSTEM = """You read job postings for a recruiter. For EACH posti
 - overseas: true if the job itself is located outside {country} (e.g. "Welder for Dubai" advertised
   in India). Jobs in {country}, or remote for an employer in {country}, are not overseas.
 - seniority_level: intern, junior (fresher, graduate, entry level), mid, senior (incl. lead), or unknown.
-- skills: up to 8 concrete skills, tools or certifications the ad asks for, short names.
+- skills: up to 8 CONCRETE skills, tools or certifications the ad asks for, short names
+  (e.g. SQL, Power BI, Python, Excel, Tableau, AWS, TIG welding, CPA). Do not list the role itself
+  ("Data Analytics" for a data analyst) or vague words (AI, reporting, analytics, communication).
 Judge only from the text given. Do not count anything. Return one entry per id, ids exactly as given."""
 
 BRIEF_SYSTEM = """You write a short talent-market brief for a recruiter from FACTS computed in code.
@@ -69,10 +71,14 @@ Rules:
 - Use only numbers that appear in the facts, written exactly as they appear there. No other numbers,
   no rounding, no estimates, no years.
 - summary: 2-3 sentences on demand, pay and the hiring outlook.
-- insights: 3-5 specific findings, one sentence each; evidence_keys = the [keys] of the facts used.
+- insights: 3-5 findings. Each is ONE plain finding in one sentence, citing at most 2 facts;
+  evidence_keys = the [keys] of the facts used. Do not write about seniority or employer concentration
+  (code adds those).
+- Never hedge ("evidence is limited", "based on limited evidence"): each fact's confidence is shown
+  next to the finding already.
 - recommendations and hiring_outlook.rating: copy the values given exactly.
 - hiring_outlook.reason: one line explaining the rating from its basis.
-- If a fact is marked low confidence, say the evidence is limited."""
+"""
 
 SENTENCE_FIX_SYSTEM = """A sentence in a market brief contains numbers that are not in the facts.
 Rewrite it so that every number is copied exactly from the facts, keeping the meaning.

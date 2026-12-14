@@ -228,8 +228,27 @@ class OutlookAssessment(BaseModel):
 class SkillCount(BaseModel):
     skill: str                       # canonical name after the alias merge
     count: int                       # postings asking for it (once per posting)
+    employers: int                   # distinct employers asking for it (the ranking key)
     share: float                     # count / relevant postings (0..1)
     posting_ids: list[str]
+
+
+class Funnel(BaseModel):
+    """One funnel for every count in the brief: run notes, key numbers and the summary all read it."""
+
+    fetched: int                     # raw postings from Adzuna, all attempts (traced via fetch_log)
+    unique: int                      # after dedupe (traced via fetch_log)
+    after_title_filter: int          # kept: deduped and passed the title filter
+    analysed: int                    # read by the batch analysis (LLM or code fallback)
+    relevant: int                    # relevant and in-country: every stat uses these
+    excluded_overseas: int
+    excluded_not_relevant: int
+
+
+class EmployerConcentration(BaseModel):
+    name: str                        # the top employer
+    count: int                       # its relevant postings
+    share: float                     # count / relevant postings (> 0.20 to be flagged)
 
 
 class SeniorityStats(BaseModel):
@@ -263,6 +282,8 @@ class MarketStats(BaseModel):
     excluded_not_relevant: int = 0   # judged to be another job: not in any stat
     skills: list[SkillCount] = []    # top 10
     postings_with_skills: int = 0    # postings with at least one skill read (skills confidence)
+    funnel: Funnel | None = None     # fetched -> unique -> title filter -> analysed -> relevant
+    employer_concentration: EmployerConcentration | None = None  # top employer > 20% of relevant postings
     seniority: SeniorityStats | None = None  # only when the user asked for a seniority
     recommendation: RecommendationStats | None = None
     evidence: dict[str, list[str]]   # number path -> posting ids behind it
@@ -387,7 +408,7 @@ CHECKPOINT_TYPES: list[tuple[str, str]] = [
         "HiringRequest", "ClarityCheck", "SearchPlan", "BroadenTitles", "WiderLocation", "Posting",
         "RecencyStats", "EmployerCount", "SalaryBucket", "FxConversion", "PayStats", "ConfidenceLevels",
         "OutlookAssessment", "MarketStats", "PostingPay", "PostingAnalysis", "BatchAnalysis", "BatchResult",
-        "SkillCount",
+        "SkillCount", "Funnel", "EmployerConcentration",
         "SeniorityStats", "RecommendationStats",
         "Insight", "Recommendations", "Outlook", "RunNotes", "MarketBrief", "SentenceFix",
     )

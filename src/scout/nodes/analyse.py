@@ -15,7 +15,7 @@ from typing import Any, Literal, TypedDict
 from langgraph.types import Send
 
 from scout import llm
-from scout.analysis import fallback_analysis, merge_skill_aliases, split_by_relevance
+from scout.analysis import fallback_analysis, filter_skills, merge_skill_aliases, split_by_relevance
 from scout.config import COUNTRY_NAMES, get_settings
 from scout.log_utils import timed_node
 from scout.prompts import BATCH_ANALYSIS_SYSTEM, batch_postings_text
@@ -153,12 +153,16 @@ async def merge_analysis(state: AgentState) -> dict[str, Any]:
         for item in batch.postings:
             answered.setdefault(item.id, item)
     postings = state["postings"]
-    analyses = merge_skill_aliases([answered.get(p.id) or fallback_analysis(p) for p in postings])
+    merged = merge_skill_aliases([answered.get(p.id) or fallback_analysis(p) for p in postings])
+    analyses, dropped = filter_skills(merged, titles_searched(state))
     kept, overseas, unrelated = split_by_relevance(postings, {a.id: a for a in analyses})
-    note = (f"Relevance: {len(postings)} analysed → {len(kept)} relevant. Excluded {len(overseas)} overseas "
-            f"postings and {len(unrelated)} not relevant to the role.")
+    notes = [(f"Relevance: {len(postings)} analysed → {len(kept)} relevant. Excluded {len(overseas)} overseas "
+              f"postings and {len(unrelated)} not relevant to the role.")]
+    if dropped:
+        shown = ", ".join(dropped[:5]) + (", …" if len(dropped) > 5 else "")
+        notes.append(f"Skills: dropped {len(dropped)} vague or role-restating skill names ({shown})")
     return {
         "posting_analysis": analyses,
         "relevant_ids": [p.id for p in kept],
-        "run_notes": [note],
+        "run_notes": notes,
     }

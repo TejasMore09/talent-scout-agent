@@ -241,7 +241,8 @@ def test_guard_through_build_stats() -> None:
 
 # --- Evidence coverage ---------------------------------------------------------------------------
 
-UNTRACED = {"postings_fetched"}  # raw fetched across attempts: traced through fetch_log instead
+# Raw fetched and deduped counts across attempts: traced through fetch_log instead.
+UNTRACED = {"postings_fetched", "funnel.fetched", "funnel.unique"}
 
 
 def numeric_paths(value: Any, prefix: str = "") -> list[tuple[str, float]]:

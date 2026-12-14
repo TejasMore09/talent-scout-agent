@@ -13,6 +13,7 @@ If the LLM gives no brief, code writes a plain template brief from the facts.
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -70,7 +71,14 @@ def fact_confidence(stats: MarketStats, dimension: Dimension, own_count: int | N
 def brief_facts(stats: MarketStats, country_name: str) -> list[Fact]:
     """The numbers the brief may use, worded by code. Only keys with evidence are kept."""
     demand, pay_level = fact_confidence(stats, "demand"), fact_confidence(stats, "pay")
-    facts = [Fact("postings_relevant", f"{stats.postings_relevant} relevant postings were analysed", demand)]
+    funnel = stats.funnel
+    if funnel is not None:
+        text = (f"Of {funnel.fetched} postings fetched, {funnel.after_title_filter} passed the title filter and "
+                f"{funnel.relevant} were relevant ({funnel.excluded_not_relevant} not relevant and "
+                f"{funnel.excluded_overseas} overseas excluded)")
+    else:
+        text = f"{stats.postings_relevant} relevant postings were analysed"
+    facts = [Fact("postings_relevant", text, demand)]
     if stats.excluded_overseas:
         facts.append(Fact("excluded_overseas", f"{stats.excluded_overseas} postings were for jobs outside "
                                                f"{country_name} and were excluded", demand))
@@ -87,14 +95,17 @@ def brief_facts(stats: MarketStats, country_name: str) -> list[Fact]:
         few = f" (based on only {pay.used_count} postings)" if pay.note and "only" in pay.note else ""
         facts.append(Fact("pay.median", f"Median disclosed pay is {money(pay.median, pay.currency)} per year, from "
                                         f"{pay.used_count} postings with disclosed pay{few}", pay_level))
+        spread = f"; P75 is {pay.spread:.2f}x P25" if pay.spread is not None else ""
         facts.append(Fact("pay.p25", f"The middle half of disclosed pay is {money(pay.p25, pay.currency)} to "
-                                     f"{money(pay.p75, pay.currency)} per year", pay_level))
+                                     f"{money(pay.p75, pay.currency)} per year{spread}", pay_level))
     facts.append(Fact("pay.disclosure_share", f"{pay.disclosure_share:.0%} of postings disclose pay "
                                               f"({pay.disclosed_count} postings); {pay.predicted_only_count} more show "
                                               "only Adzuna estimates, which are not used", pay_level))
     for i, skill in enumerate(stats.skills[:5]):
+        employers = "1 employer" if skill.employers == 1 else f"{skill.employers} employers"
         facts.append(Fact(f"skills.{i}.count", f"{skill.skill} is asked for in {skill.count} postings "
-                                               f"({skill.share:.0%})", fact_confidence(stats, "skills", skill.count)))
+                                               f"({skill.share:.0%}) from {employers}",
+                          fact_confidence(stats, "skills", skill.employers)))
     return [f for f in facts if stats.evidence.get(f.key)]
 
 
@@ -131,6 +142,40 @@ def ground_insight(insight: Insight, stats: MarketStats, facts: dict[str, Fact])
     ids = {pid for key in keys for pid in stats.evidence[key]}
     level = lowest([facts[key].confidence for key in keys])
     return insight.model_copy(update={"evidence_keys": keys, "confidence": level, "postings_behind": len(ids)})
+
+
+def concentration_insight(stats: MarketStats) -> Insight | None:
+    """Written in code: one employer posted more than 20% of the relevant postings."""
+    conc = stats.employer_concentration
+    if conc is None:
+        return None
+    finding = (f"{conc.name} posted {conc.count} of {stats.postings_relevant} relevant postings ({conc.share:.0%}), "
+               "so counts lean on one employer")
+    return Insight(finding=finding, evidence_keys=["employer_concentration.share"],
+                   confidence=stats.confidence.demand, postings_behind=conc.count)
+
+
+# Hedging the LLM sometimes adds; the confidence chip already says how strong the evidence is.
+_FILLER_START = re.compile(r"^(the\s+)?(\w+\s+)?evidence\s+(is|remains)\s+limited\b"
+                           r"(\s+(because|as|since)\s+|[^,.]*,\s*((but|and|as|so|with)\s+)?)", re.IGNORECASE)
+_FILLER_INLINE = [
+    re.compile(r",?\s*(though|but|while|where|and)?\s*(the\s+)?evidence\s+(is|remains)\s+limited"
+               r"(\s+(for|on|regarding)\b)?", re.IGNORECASE),
+    re.compile(r",?\s*(based\s+on|with)\s+limited\s+evidence\b", re.IGNORECASE),
+    re.compile(r"(^|\s+)limited\s+evidence\s+(shows|showing|suggests|suggesting)\b", re.IGNORECASE),
+]
+
+
+def strip_filler(text: str) -> str:
+    """Remove "evidence is limited"-style hedging and tidy the sentence that is left."""
+    cleaned = _FILLER_START.sub("", text.strip())
+    for pattern in _FILLER_INLINE:
+        cleaned = pattern.sub("", cleaned)
+    cleaned = re.sub(r"\s+([,.;)])", r"\1", re.sub(r"\s{2,}", " ", cleaned)).strip(" ,;")
+    if not cleaned:
+        return text
+    cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned if cleaned.endswith((".", "!", "?")) else f"{cleaned}."
 
 
 def seniority_insight(stats: MarketStats) -> Insight | None:
@@ -257,15 +302,16 @@ async def finalise(draft: MarketBrief, state: AgentState, stats: MarketStats, fa
         else:
             insights.append(grounded)
     reason = stats.outlook.basis if stats.outlook.limited_data else draft.hiring_outlook.reason
+    insights = [i.model_copy(update={"finding": strip_filler(i.finding)}) for i in insights]
     brief = draft.model_copy(update={
-        "role": role, "location": location, "insights": insights,
+        "role": role, "location": location, "insights": insights, "summary": strip_filler(draft.summary),
         "recommendations": recommendations(stats, role),
         "hiring_outlook": Outlook(rating=stats.outlook.rating, reason=reason),
     })
     brief = await validate_brief(brief, stats, facts, log)
-    extra = seniority_insight(stats)
-    if extra is not None:
-        brief.insights.append(extra)
+    for extra in (concentration_insight(stats), seniority_insight(stats)):
+        if extra is not None:
+            brief.insights.append(extra)
     return brief.model_copy(update={"run_notes": run_notes(state, stats, problems(log))})
 
 

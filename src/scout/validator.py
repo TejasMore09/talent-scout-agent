@@ -23,11 +23,11 @@ from pydantic import BaseModel
 
 UNIT_SCALE: dict[str, float] = {
     "%": 0.01, "percent": 0.01, "k": 1e3, "m": 1e6, "million": 1e6,
-    "lakh": 1e5, "lakhs": 1e5, "lpa": 1e5, "crore": 1e7, "crores": 1e7,
+    "lakh": 1e5, "lakhs": 1e5, "lpa": 1e5, "crore": 1e7, "crores": 1e7, "x": 1.0,
 }
 _NUMBER = re.compile(
     r"(?<![\w./])(\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-    r"(?:\s?(%|percent\b|k\b|m\b|million\b|lakhs?\b|lpa\b|crores?\b))?"
+    r"(?:\s?(%|percent\b|k\b|m\b|million\b|lakhs?\b|lpa\b|crores?\b)|(x)\b)?"
     r"(?![\w%])",
     re.IGNORECASE,
 )
@@ -53,7 +53,7 @@ def find_numbers(text: str) -> list[TextNumber]:
     matches = list(_NUMBER.finditer(text))
     found = []
     for i, match in enumerate(matches):
-        digits, unit = match.group(1), (match.group(2) or "").lower()
+        digits, unit = match.group(1), (match.group(2) or match.group(3) or "").lower()
         next_unit = matches[i + 1].group(2) if i + 1 < len(matches) else None
         if not unit and next_unit and _RANGE_GAP.match(text[match.end():matches[i + 1].start()]):
             unit = next_unit.lower()  # "11.0–16.0 lakh": 11.0 is lakh too

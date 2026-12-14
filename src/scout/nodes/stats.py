@@ -8,7 +8,7 @@ each number. Run notes summarise it in words.
 from datetime import UTC, datetime
 from typing import Any
 
-from scout.analysis import build_stats
+from scout.analysis import build_stats, funnel_line
 from scout.config import COUNTRY_CURRENCY, FX_PER_EUR, get_settings
 from scout.log_utils import timed_node
 from scout.state import AgentState, MarketStats, PostingAnalysis
@@ -27,7 +27,8 @@ def money(amount: float | None, currency: str) -> str:
 def stats_notes(stats: MarketStats) -> list[str]:
     """Plain-language summary lines for the run notes (numbers copied from stats, never re-derived)."""
     rec, pay, conf, out = stats.recency, stats.pay, stats.confidence, stats.outlook
-    lines = [
+    lines = [f"Funnel: {funnel_line(stats.funnel)}"] if stats.funnel else []
+    lines += [
         (f"Demand: {stats.postings_relevant} postings, {rec.share_7d:.0%} posted in the last 7 days, "
          f"{stats.distinct_employers} employers; confidence {conf.demand} ({conf.reasons['demand']})"),
     ]
@@ -43,8 +44,12 @@ def stats_notes(stats: MarketStats) -> list[str]:
         lines.append(f"Pay: {pay.excluded_implausible} disclosed salaries excluded "
                      "(ambiguous range or implausible amount)")
     if stats.skills:
-        top = ", ".join(f"{s.skill} ({s.count})" for s in stats.skills[:5])
+        top = ", ".join(f"{s.skill} ({s.count} postings, {s.employers} employers)" for s in stats.skills[:5])
         lines.append(f"Skills: {top}; read from {stats.postings_with_skills} postings; confidence {conf.skills}")
+    if stats.employer_concentration is not None:
+        conc = stats.employer_concentration
+        lines.append(f"Employer concentration: {conc.name} posted {conc.count} of {stats.postings_relevant} "
+                     f"relevant postings ({conc.share:.0%}); counts lean on one employer")
     if stats.seniority is not None:
         sen = stats.seniority
         lines.append(f"Seniority: {sen.matched} of {stats.postings_relevant} postings ({sen.share_requested:.0%}) "
@@ -79,6 +84,7 @@ async def compute_stats(state: AgentState) -> dict[str, Any]:
         fetch_attempt=state["fetch_attempt"],
         country_fallback=state["country_fallback"],
         postings_fetched=sum(entry["fetched"] for entry in state["fetch_log"]),
+        postings_unique=sum(entry["new_unique"] for entry in state["fetch_log"]),
         analysis=analysis_lookup(state),
         requested_seniority=(plan.seniority if plan else None) or state["request"].seniority,
     )
