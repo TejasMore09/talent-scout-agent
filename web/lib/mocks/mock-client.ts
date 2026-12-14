@@ -9,10 +9,13 @@
  *  - a lone generic role, or no location     → pauses with 2 clarifying questions
  *    (e.g. "Engineer, Texas", "Data Analyst")
  *  - anything else ("Data Analyst, Bangalore") → runs straight to a brief
+ * A seniority word in the request ("Fresher Data Analyst, Pune") is recorded, never searched,
+ * and the brief ends with the code-written seniority insight.
  */
 import type { RunStreamHandlers, ScoutClient } from "@/lib/api/client";
 import {
   ApiError,
+  type BatchResult,
   type FetchAttempt,
   type NodeTiming,
   type RunDetail,
@@ -20,25 +23,29 @@ import {
   type RunEventDataMap,
   type RunEventType,
   type RunRecord,
-  type RunSummary,
   type SearchPlan,
-  type SkillCount,
   type Stats,
 } from "@/lib/api/types";
 import { titleCase } from "@/lib/format";
 import { ADZUNA_COUNTRIES } from "@/lib/markets";
 import {
+  batchErrors,
+  batchNote,
+  buildBatches,
   buildBrief,
-  computeSkills,
   computeStats,
   currencyForCountry,
   generatePostings,
   inferCountry,
+  levelForWord,
+  mergeNote,
   regionFor,
+  relevantPostings,
   type FetchOutcome,
   type GeneratedPosting,
   type MarketContext,
 } from "@/lib/mocks/fixtures";
+import { renderBriefMarkdown } from "@/lib/mocks/markdown";
 import {
   loadAllRuns,
   loadRun,
@@ -55,6 +62,8 @@ interface ScriptStep {
   label: string;
   ms: number; // the duration reported in the progress event
   detail?: string | null; // the step's main run note
+  timingNode?: string; // the name in the run's timings when it differs (analyse_batch_2)
+  parallel?: boolean; // finishes alongside the step before it (Send branches)
 }
 
 const INTAKE_STEPS: ScriptStep[] = [
@@ -70,7 +79,7 @@ const AFTER_ANSWERS_STEPS: ScriptStep[] = [
 const FAILURE_MESSAGE = "fetch: Adzuna HTTP 503 on page 1 after 3 attempts";
 
 /** Real wait between mock events: a fraction of the reported duration, so a run takes ~8 s. */
-const waitFor = (step: ScriptStep): number => Math.min(Math.max(step.ms * 0.25, 160), 850);
+const waitFor = (step: ScriptStep): number => (step.parallel ? 220 : Math.min(Math.max(step.ms * 0.25, 160), 850));
 
 /** Simulated network latency for the plain HTTP calls. */
 const NETWORK_DELAY_MS = 250;
@@ -85,14 +94,20 @@ const GENERIC_ROLES = new Set(["engineer", "developer", "manager", "analyst", "d
 /** Niche roles with almost no local postings: they show the country-wide fallback. */
 const SCARCE_ROLE = /\b(underwater|welder|glassblower|diver)\b/i;
 
-/** "Data Analyst, Bangalore" or "Data Analyst in Bangalore" → role + location. */
-function parseRequest(text: string): { role: string; location: string | null } {
+/**
+ * "Data Analyst, Bangalore" or "Data Analyst in Bangalore" → role + location. A leading
+ * seniority word ("Fresher Data Analyst") is split off: it is recorded, never searched.
+ */
+function parseRequest(text: string): StoredRun["resolved"] {
   const [rolePart, ...rest] = text.split(/,|\s+in\s+/i);
   const location = rest.join(", ").trim();
-  return { role: titleCase(rolePart || text), location: location ? titleCase(location) : null };
+  const words = (rolePart || text).trim().split(/\s+/);
+  const seniority = words.length > 1 && levelForWord(words[0]) ? words[0].toLowerCase() : null;
+  const role = titleCase(seniority ? words.slice(1).join(" ") : words.join(" "));
+  return { role, location: location ? titleCase(location) : null, seniority };
 }
 
-function pickScenario(text: string, parsed: { role: string; location: string | null }): MockScenario {
+function pickScenario(text: string, parsed: StoredRun["resolved"]): MockScenario {
   if (/fail/i.test(text)) return "failure";
   if (!parsed.location || GENERIC_ROLES.has(parsed.role.toLowerCase())) return "clarify";
   if (SCARCE_ROLE.test(parsed.role)) return "scarce";
@@ -119,7 +134,7 @@ function applyAnswer(run: StoredRun, question: PendingQuestion, answer: string):
   if (question.kind === "location") {
     run.resolved.location = titleCase(answer);
   } else if (question.kind === "seniority") {
-    run.resolved.role = `${titleCase(answer)} ${role}`;
+    run.resolved.seniority = answer.toLowerCase(); // recorded for the seniority share, never searched
   } else {
     const mentionsRole = answer.toLowerCase().includes(role.toLowerCase());
     run.resolved.role = mentionsRole ? titleCase(answer) : `${titleCase(answer)} ${role}`;
@@ -146,6 +161,7 @@ function marketContext(run: StoredRun): MarketContext {
     country,
     localCurrency: currencyForCountry(country),
     requestedCurrency: run.record.currency,
+    requestedSeniority: run.resolved.seniority ?? null,
     asOf: run.record.created_at,
     seed: run.record.run_id,
     scarce: run.scenario === "scarce",
@@ -155,16 +171,24 @@ function marketContext(run: StoredRun): MarketContext {
 function searchPlan(context: MarketContext): SearchPlan {
   const titles = context.scarce
     ? [context.role, `Commercial ${context.role}`, `Offshore ${context.role}`]
-    : [context.role, `Senior ${context.role}`, `Lead ${context.role}`, `${context.role} Specialist`];
+    : [context.role, `Lead ${context.role}`, `${context.role} Specialist`];
   return {
     title_variants: titles,
     location: context.location,
     country_code: context.country,
     max_days_old: 30,
     target_postings: 100,
-    seniority: null,
+    seniority: context.requestedSeniority,
     work_mode: null,
   };
+}
+
+/** The assumption the backend states when a seniority was asked for. */
+function seniorityAssumption(seniority: string): string {
+  return (
+    `Seniority '${seniority}' is not used as a search term: the search uses base titles, ` +
+    "and the brief reports the share of postings at that level."
+  );
 }
 
 function countryName(code: string): string {
@@ -241,8 +265,8 @@ interface Research {
   generated: GeneratedPosting[];
   fetchLog: FetchAttempt[];
   outcome: FetchOutcome;
+  batches: BatchResult[];
   stats: Stats;
-  skills: SkillCount[];
 }
 
 function simulateResearch(run: StoredRun): Research {
@@ -258,11 +282,8 @@ function simulateResearch(run: StoredRun): Research {
     postingsFetched: fetchLog.reduce((sum, attempt) => sum + attempt.fetched, 0),
   };
   const stats = computeStats(generated, context, outcome);
-  return { context, plan, generated, fetchLog, outcome, stats, skills: computeSkills(generated) };
+  return { context, plan, generated, fetchLog, outcome, batches: buildBatches(generated, context.seed), stats };
 }
-
-/** Parallel analysis batches for this many postings (at most 5). */
-const batchCount = (postings: number): number => Math.min(5, Math.max(1, Math.ceil(postings / 12)));
 
 /** "Attempt 1: 4 title(s), 101 fetched → 92 unique → 74 kept (18 unrelated titles dropped)" */
 function attemptNote(attempt: FetchAttempt): string {
@@ -317,26 +338,41 @@ function researchSteps(research: Research): ScriptStep[] {
     }
     steps.push(...fetchRoundSteps(fetchLog.filter((attempt) => attempt.attempt === round), round - 1));
   }
-  const batches = batchCount(stats.postings_relevant);
+  // The batches run in parallel (Send): they finish close together, shortest first.
+  const byFinish = [...research.batches].sort((a, b) => a.ms - b.ms);
   steps.push(
+    ...byFinish.map((batch, order) => ({
+      node: "analyse_batch",
+      label: "Batch analysed",
+      ms: batch.ms,
+      detail: batchNote(batch),
+      timingNode: `analyse_batch_${batch.index}`,
+      parallel: order > 0,
+    })),
+    { node: "merge_analysis", label: "Analysis merged", ms: 8, detail: mergeNote(research.generated) },
     {
       node: "compute_stats",
       label: "Market numbers computed",
       ms: 21,
       detail:
-        `${stats.postings_relevant} postings, ${stats.pay.used_count} usable salaries; outlook ` +
+        `${stats.postings_relevant} relevant postings, ${stats.pay.used_count} usable salaries; outlook ` +
         `${stats.outlook.rating}${stats.outlook.limited_data ? " (limited data)" : ""}`,
     },
-    ...Array.from({ length: batches }, (_, index) => ({
-      node: "analyse_batch",
-      label: `Batch ${index + 1} of ${batches} analysed`,
-      ms: 2200 + index * 95,
-    })),
-    { node: "merge_analysis", label: "Skills merged", ms: 8 },
-    { node: "write_brief", label: "Brief written", ms: 3920 },
+    { node: "write_brief", label: "Brief written", ms: 5920, detail: writeBriefNote(research) },
     { node: "render", label: "Brief rendered", ms: 6 },
   );
   return steps;
+}
+
+/** write_brief's note: "Brief: 5 insights, outlook Competitive". */
+function writeBriefNote(research: Research): string {
+  const { context, stats } = research;
+  const emptyNotes = {
+    questions_asked: [], answers_given: [], postings_fetched: 0, postings_relevant: 0,
+    fetch_attempts: research.outcome.fetchAttempts, assumptions: [], errors: [], timings_ms: {},
+  };
+  const insights = buildBrief(context, stats, emptyNotes, countryName(context.country)).insights.length;
+  return `Brief: ${insights} insights, outlook ${stats.outlook.rating}`;
 }
 
 /** Steps before the mock failure: the plan, then the model's first search choice. */
@@ -361,6 +397,16 @@ function failureFetchLog(plan: SearchPlan): FetchAttempt[] {
 
 // ---------- Building results ----------
 
+/** The run's timings, with the batch entries taken from its batches (they run in parallel). */
+function timingsWithBatches(run: StoredRun, batches: readonly BatchResult[]): NodeTiming[] {
+  const isBatch = (timing: NodeTiming): boolean => /^analyse_batch(_\d+)?$/.test(timing.node);
+  const at = run.timings.findIndex(isBatch);
+  if (at === -1) return run.timings;
+  const rest = run.timings.filter((timing) => !isBatch(timing));
+  const batchTimings = batches.map((batch) => ({ node: `analyse_batch_${batch.index}`, ms: batch.ms }));
+  return [...rest.slice(0, at), ...batchTimings, ...rest.slice(at)];
+}
+
 /** GET /runs/{id} for a mock run: computes everything from its seeded postings. */
 function buildDetail(run: StoredRun): RunDetail {
   const completed = run.record.status === "completed";
@@ -370,46 +416,76 @@ function buildDetail(run: StoredRun): RunDetail {
   const plan = research?.plan ?? (failed ? searchPlan(marketContext(run)) : null);
   const fetchLog = research?.fetchLog ?? (failed && plan ? failureFetchLog(plan) : []);
   const stats = research?.stats ?? null;
-  const errors = run.record.error ? [run.record.error] : [];
-  const assumptions =
-    research?.outcome.countryFallback ? [...run.assumptions, fallbackNote(research.context)] : run.assumptions;
+  const countryFallback = research?.outcome.countryFallback ?? false;
+  const timings = research ? timingsWithBatches(run, research.batches) : run.timings;
+  const validatorErrors = research ? (run.validatorErrors ?? []) : [];
+  const errors = [
+    ...(run.record.error ? [run.record.error] : []),
+    ...(research?.batches.flatMap(batchErrors) ?? []),
+    ...validatorErrors,
+  ];
+
+  const assumptions = [...run.assumptions];
+  if (plan?.seniority) assumptions.push(seniorityAssumption(plan.seniority));
+  if (research && countryFallback) assumptions.push(fallbackNote(research.context));
 
   const runNotes: string[] = [];
   if (plan) runNotes.push(planNote(plan));
   runNotes.push(...fetchLog.map(attemptNote));
-  if (research?.outcome.countryFallback) runNotes.push(fallbackNote(research.context));
-  if (stats) {
-    runNotes.push(`Analysed ${stats.postings_relevant} postings in ${batchCount(stats.postings_relevant)} parallel batches`);
+  if (research && countryFallback) runNotes.push(fallbackNote(research.context));
+  if (research) {
+    runNotes.push(...research.batches.map(batchNote), mergeNote(research.generated), writeBriefNote(research));
+    runNotes.push(...validatorErrors);
   }
   if (run.record.status === "awaiting_input") runNotes.push("Paused: waiting for answers to clarifying questions");
 
-  const brief = research
-    ? buildBrief(
-        research.context,
-        research.generated,
-        research.stats,
-        research.skills,
-        {
-          questions_asked: run.qaLog.map((pair) => pair.question),
-          answers_given: run.qaLog.map((pair) => pair.answer),
-          postings_fetched: research.stats.postings_fetched,
-          postings_relevant: research.stats.postings_relevant,
-          fetch_attempts: research.outcome.fetchAttempts,
-          assumptions,
-          errors,
-          timings_ms: Object.fromEntries(run.timings.map((timing) => [timing.node, timing.ms])),
-        },
-        research.outcome.countryFallback,
-      )
-    : null;
+  let brief = null;
+  let briefMarkdown = null;
+  if (research) {
+    const { context } = research;
+    const country = countryName(context.country);
+    brief = buildBrief(
+      context,
+      research.stats,
+      {
+        questions_asked: run.qaLog.map((pair) => pair.question),
+        answers_given: run.qaLog.map((pair) => pair.answer),
+        postings_fetched: research.stats.postings_fetched,
+        postings_relevant: research.stats.postings_relevant,
+        fetch_attempts: research.outcome.fetchAttempts,
+        assumptions,
+        errors,
+        timings_ms: timings.reduce<Record<string, number>>(
+          (sums, timing) => ({ ...sums, [timing.node]: (sums[timing.node] ?? 0) + timing.ms }),
+          {},
+        ),
+      },
+      country,
+    );
+    // As the backend labels it: the first location searched, and the proxy when it stood in.
+    if (countryFallback) brief.location = `${context.location} (${country}-wide postings used as a proxy)`;
+    const postings = research.generated.map((item) => item.posting);
+    briefMarkdown = renderBriefMarkdown(brief, research.stats, postings, relevantIds(research.generated));
+  }
 
   return {
     run: run.record,
+    summary: {
+      role: brief?.role ?? run.resolved.role,
+      location: brief?.location ?? run.resolved.location ?? "",
+      plan,
+      postings: stats?.postings_relevant ?? 0,
+      fetch_attempts: Math.max(0, ...fetchLog.map((attempt) => attempt.attempt)),
+      country_fallback: countryFallback,
+      clarify_rounds: run.round,
+      assumptions,
+      errors,
+    },
     request: {
       raw_text: run.record.request_text,
       role: run.resolved.role,
       location: run.resolved.location,
-      seniority: null,
+      seniority: run.resolved.seniority ?? null,
       work_mode: null,
       currency: run.record.currency,
       country: run.record.country,
@@ -420,27 +496,30 @@ function buildDetail(run: StoredRun): RunDetail {
     postings: research?.generated.map((item) => item.posting) ?? [],
     fetch_log: fetchLog,
     stats,
-    skills: research?.skills ?? [],
+    posting_analysis: research?.generated.map((item) => item.analysis) ?? [],
+    relevant_ids: research ? relevantIds(research.generated) : null,
+    batch_results: research?.batches ?? [],
     brief,
+    brief_markdown: briefMarkdown,
     run_notes: runNotes,
     errors,
-    timings: run.timings,
+    timings,
   };
 }
 
-function summaryFor(run: StoredRun): RunSummary {
+function relevantIds(generated: readonly GeneratedPosting[]): string[] {
+  return relevantPostings(generated).map((item) => item.posting.id);
+}
+
+/** The brief, or the contract's 404 / 409 errors (GET /runs/{id}/brief.json and /brief.md). */
+function briefOf(runId: string): RunDetail & { brief: NonNullable<RunDetail["brief"]> } {
+  const run = loadRun(runId);
+  if (!run) throw new ApiError("run_not_found", `No run with id ${runId}.`, 404);
   const detail = buildDetail(run);
-  return {
-    role: detail.brief?.role ?? run.resolved.role,
-    location: detail.brief?.location ?? run.resolved.location ?? "",
-    plan: detail.plan,
-    postings: detail.stats?.postings_relevant ?? 0,
-    fetch_attempts: Math.max(0, ...detail.fetch_log.map((attempt) => attempt.attempt)),
-    country_fallback: detail.fetch_log.some((attempt) => attempt.scope === "country"),
-    clarify_rounds: run.round,
-    assumptions: detail.assumptions,
-    errors: detail.errors,
-  };
+  if (!detail.brief) {
+    throw new ApiError("brief_not_ready", `Run ${runId} has no brief yet (status: ${run.record.status}).`, 409);
+  }
+  return { ...detail, brief: detail.brief };
 }
 
 // ---------- The stream ----------
@@ -512,7 +591,7 @@ function streamRun(runId: string, handlers: RunStreamHandlers): () => void {
     for (const step of steps) {
       await sleep(waitFor(step));
       if (cancelled) return; // like a dropped connection: the run stays "running"
-      completedSteps.push({ node: step.node, ms: step.ms });
+      completedSteps.push({ node: step.timingNode ?? step.node, ms: step.ms });
       emit(makeEvent("progress", runId, { node: step.node, label: step.label, ms: step.ms, detail: step.detail ?? null }));
     }
     await sleep(200);
@@ -539,7 +618,7 @@ function streamRun(runId: string, handlers: RunStreamHandlers): () => void {
       saveRun(run);
       const detail = buildDetail(run);
       if (detail.brief) emit(makeEvent("brief", runId, { brief: detail.brief }));
-      emit(makeEvent("done", runId, { summary: summaryFor(run) }));
+      emit(makeEvent("done", runId, { summary: detail.summary }));
     }
   };
 
@@ -610,6 +689,18 @@ export const mockClient: ScoutClient = {
     const run = loadRun(runId);
     if (!run) throw new ApiError("run_not_found", `No run with id ${runId}.`, 404);
     return buildDetail(run);
+  },
+
+  async getBriefJson(runId) {
+    await sleep(NETWORK_DELAY_MS);
+    const detail = briefOf(runId);
+    return { brief: detail.brief, stats: detail.stats };
+  },
+
+  async getBriefMarkdown(runId) {
+    await sleep(NETWORK_DELAY_MS);
+    const detail = briefOf(runId);
+    return detail.brief_markdown ?? "";
   },
 
   async listRuns(limit = 50) {

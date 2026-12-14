@@ -2,8 +2,8 @@
  * TypeScript view of docs/API_CONTRACT.md: the single source of truth for every shape
  * the frontend exchanges with the FastAPI backend.
  *
- * `SkillCount` is provisional until backend Phase 4. Keep every contract type in this
- * one file so a contract change is a one-file edit.
+ * Matches the contract as of backend Phase 4. Keep every contract type in this one file
+ * so a contract change is a one-file edit.
  */
 
 // ---------- Runs ----------
@@ -150,6 +150,15 @@ export interface PayStats {
   distribution: SalaryBucket[]; // 6 equal-width buckets
   fx: FxConversion | null;
   note: string | null; // "based on only N postings" or "no disclosed pay"
+  /** Posting id → how its disclosed salary was read. Estimate-only and no-pay postings are absent. */
+  by_posting: Record<string, PostingPay>;
+}
+
+/** One posting's disclosed salary as the pay stats read it. */
+export interface PostingPay {
+  period: PayPeriod | null; // null = excluded
+  annual: number | null; // annualised midpoint in `pay.currency`; null = excluded
+  used: boolean; // false = excluded (ambiguous range or implausible amount)
 }
 
 export type ConfidenceKind = "demand" | "pay" | "skills" | "outlook";
@@ -164,6 +173,30 @@ export interface OutlookAssessment {
   signals: { kept: number; share_7d: number; distinct_employers: number; pay_spread: number | null };
   limited_data: boolean; // < 10 postings or country fallback: the low-evidence guard applied
   basis: string; // plain-language basis; show verbatim
+  max_points: Record<OutlookSignal, number>; // most points each signal can earn (2 / 2 / 2 / 1)
+  rating_bands: Record<OutlookRating, [min: number, max: number]>; // total points per rating
+}
+
+/** The level a posting targets, as the batch analysis read it. */
+export type SeniorityLevel = "intern" | "junior" | "mid" | "senior" | "unknown";
+
+/** Share of relevant postings at the seniority the user asked for. */
+export interface SeniorityStats {
+  requested: string; // the user's word, e.g. "fresher"
+  level: SeniorityLevel; // what it maps to, e.g. "junior"
+  counts: Record<SeniorityLevel, number>;
+  matched: number; // postings at the requested level
+  share_requested: number; // matched / relevant postings (0..1)
+}
+
+/** The job-ad recommendation, computed in code; the brief copies it. */
+export interface RecommendationStats {
+  job_title: string | null; // most common relevant title, seniority words removed
+  job_title_count: number; // postings using that title
+  salary_band: string | null; // e.g. "INR 14.5–19.5 lakh per year (low confidence: 5 postings)"
+  salary_low: number | null; // the rounded band edges
+  salary_high: number | null;
+  lead_skills: string[]; // top 3-5 skills seen in 2+ postings
 }
 
 /** Every number computed in code from the postings (backend compute_stats, Phase 3). */
@@ -185,21 +218,52 @@ export interface Stats {
   pay: PayStats;
   confidence: Record<ConfidenceKind, Confidence> & { reasons: Record<ConfidenceKind, string> };
   outlook: OutlookAssessment;
-  /** Number path → posting ids behind it, e.g. "pay.median", "recency.le_7d", "top_employers.0.count". */
+  excluded_overseas: number; // jobs outside the requested country: in no stat
+  excluded_not_relevant: number; // another job: in no stat
+  skills: SkillCount[]; // top 10, each skill counted once per posting
+  postings_with_skills: number; // postings with at least one skill read
+  seniority: SeniorityStats | null; // only when the user asked for a seniority
+  recommendation: RecommendationStats | null;
+  /**
+   * Number path → posting ids behind it, e.g. "pay.median", "recency.le_7d", "top_employers.0.count",
+   * "skills.0.count", "seniority.share_requested", "excluded_overseas", "pay.by_posting.<id>.annual".
+   */
   evidence: Record<string, string[]>;
 }
 
-/** PROVISIONAL. count = postings mentioning the skill; share = count / relevant postings (0..1). */
+/** One skill: count = relevant postings asking for it; share = count / relevant postings (0..1). */
 export interface SkillCount {
-  skill: string;
+  skill: string; // canonical name after the alias merge
   count: number;
   share: number;
+  posting_ids: string[];
 }
 
 export interface Insight {
   finding: string;
-  confidence: Confidence;
-  postings_behind: number;
+  evidence_keys: string[]; // Stats.evidence paths the finding uses
+  confidence: Confidence; // lowest level of its facts
+  postings_behind: number; // size of the union of its keys' evidence ids
+}
+
+/** The batch analysis's reading of one kept posting. */
+export interface PostingAnalysis {
+  id: string;
+  relevant: boolean; // the requested role, or one of the titles searched
+  overseas: boolean; // the job is outside the requested country: excluded from every stat
+  seniority_level: SeniorityLevel;
+  skills: string[]; // canonical names, each once
+  source: "llm" | "code"; // "code" = the LLM gave no answer; filled from the title
+}
+
+/** What one parallel analyse_batch branch produced. */
+export interface BatchResult {
+  index: number; // 1-based
+  count: number; // batches in this run
+  size: number; // postings in this batch
+  ms: number;
+  analysed_by_llm: number; // the rest were filled in code
+  postings: PostingAnalysis[];
 }
 
 export interface BriefRunNotes {
@@ -227,6 +291,7 @@ export interface MarketBrief {
 /** Response of GET /runs/{id}. */
 export interface RunDetail {
   run: RunRecord;
+  summary: RunSummary; // the same object as the done event's summary
   request: HiringRequest | null;
   plan: SearchPlan | null;
   qa_log: QaPair[];
@@ -234,8 +299,11 @@ export interface RunDetail {
   postings: Posting[]; // kept after dedupe and the title filter
   fetch_log: FetchAttempt[];
   stats: Stats | null;
-  skills: SkillCount[];
+  posting_analysis: PostingAnalysis[]; // one per kept posting
+  relevant_ids: string[] | null; // relevant AND not overseas: what every stat uses; null until analysed
+  batch_results: BatchResult[];
   brief: MarketBrief | null;
+  brief_markdown: string | null; // the brief rendered as Markdown
   run_notes: string[];
   errors: string[]; // fetch errors and step errors, merged
   timings: NodeTiming[];
@@ -296,6 +364,14 @@ export type RunEvent = {
   [K in RunEventType]: { type: K; run_id: string; data: RunEventDataMap[K]; ts: string };
 }[RunEventType];
 
+// ---------- Brief download (GET /runs/{id}/brief.json and /brief.md) ----------
+
+/** brief.json: the brief plus the stats behind it. */
+export interface BriefDocument {
+  brief: MarketBrief;
+  stats: Stats | null;
+}
+
 // ---------- Errors ----------
 
 /** Body of every non-2xx response. */
@@ -308,6 +384,7 @@ export type ApiErrorCode =
   | "validation_error"
   | "invalid_run_state"
   | "run_not_found"
+  | "brief_not_ready"
   | "internal_error"
   | "network_error"
   | "bad_response"

@@ -8,6 +8,7 @@ import { openRunEventSource } from "@/lib/api/stream";
 import {
   ApiError,
   type ApiErrorBody,
+  type BriefDocument,
   type RunDetail,
   type RunListResponse,
   type RunRecord,
@@ -30,13 +31,13 @@ function toApiError(body: unknown, status: number): ApiError {
   return new ApiError(code, `The API answered with HTTP ${status}.`, status);
 }
 
-/** Sends one JSON request and returns the parsed body, or throws an ApiError. */
-async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+/** Sends one request; a network failure or a non-2xx answer becomes an ApiError. */
+async function send(path: string, init: RequestInit, accept: string): Promise<Response> {
   let response: Response;
   try {
     response = await fetch(`${API_URL}${path}`, {
       ...init,
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: { "Content-Type": "application/json", Accept: accept },
     });
   } catch {
     throw new ApiError(
@@ -45,13 +46,28 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
       0,
     );
   }
+  if (!response.ok) {
+    // Errors are JSON ({error: {code, message}}) whatever was asked for.
+    const body: unknown = await response.json().catch(() => null);
+    throw toApiError(body, response.status);
+  }
+  return response;
+}
 
+/** Sends one JSON request and returns the parsed body, or throws an ApiError. */
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await send(path, init, "application/json");
   const body: unknown = await response.json().catch(() => null);
-  if (!response.ok) throw toApiError(body, response.status);
   if (body === null) {
     throw new ApiError("bad_response", "The API sent an empty or invalid response.", response.status);
   }
   return body as T;
+}
+
+/** Sends one request for a text document (e.g. Markdown) and returns its text. */
+async function requestText(path: string): Promise<string> {
+  const response = await send(path, {}, "text/markdown, text/plain");
+  return response.text();
 }
 
 const runPath = (runId: string): string => `/runs/${encodeURIComponent(runId)}`;
@@ -72,6 +88,10 @@ export const httpClient: ScoutClient = {
     const response = await requestJson<RunListResponse>(`/runs?limit=${limit}`);
     return response.runs;
   },
+
+  getBriefJson: (runId) => requestJson<BriefDocument>(`${runPath(runId)}/brief.json`),
+
+  getBriefMarkdown: (runId) => requestText(`${runPath(runId)}/brief.md`),
 
   streamRun: (runId, handlers) => openRunEventSource(`${API_URL}${runPath(runId)}/stream`, handlers),
 };

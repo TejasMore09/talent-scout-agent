@@ -48,27 +48,45 @@ export const GRAPH_NODES: Record<string, GraphNodeInfo> = {
   analyse_batch: {
     label: "Analyse batch ×N",
     kind: "llm",
-    description: "Batches run in parallel (Send): relevance and skills for each posting.",
+    description:
+      "Batches of up to 25 run in parallel (Send): relevance, overseas, seniority level and skills for each posting.",
   },
   merge_analysis: {
     label: "Merge analysis",
     kind: "code",
-    description: "Keeps relevant postings and merges skill aliases, counting each once per posting.",
+    description: "Joins the batches; overseas and not-relevant postings are left out of every number.",
   },
   compute_stats: {
     label: "Compute stats",
     kind: "code",
-    description: "Computes demand, recency, employers, pay percentiles and confidence in Python.",
+    description:
+      "Computes demand, recency, employers, pay, skills, seniority share, recommendations and confidence in Python.",
   },
   write_brief: {
     label: "Write brief",
     kind: "llm",
-    description: "Writes the brief with structured output; a validator checks every number against the stats.",
+    description:
+      "Writes the brief with structured output; insights cite stat keys and a validator checks every number.",
   },
   render: { label: "Render", kind: "code", description: "Builds the JSON and Markdown brief and saves the run." },
 };
 
+/** Timings name each parallel batch: analyse_batch_1, analyse_batch_2, … */
+const BATCH_TIMING = /^analyse_batch_(\d+)$/;
+
+/** True for the analyse_batch node and its per-batch timing names. */
+export function isBatchNode(node: string): boolean {
+  return node === "analyse_batch" || BATCH_TIMING.test(node);
+}
+
+/** The graph node a timing name belongs to: "analyse_batch_2" → "analyse_batch". */
+export function graphNode(node: string): string {
+  return BATCH_TIMING.test(node) ? "analyse_batch" : node;
+}
+
 /** Friendly name for a node, or the raw name for nodes the UI doesn't know yet. */
 export function nodeLabel(node: string): string {
+  const batch = BATCH_TIMING.exec(node);
+  if (batch) return `Analyse batch ${batch[1]}`;
   return GRAPH_NODES[node]?.label ?? node;
 }

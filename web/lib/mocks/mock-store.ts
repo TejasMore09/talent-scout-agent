@@ -19,8 +19,8 @@ export interface PendingQuestion {
 export interface StoredRun {
   record: RunRecord;
   scenario: MockScenario;
-  /** Role and location as resolved so far (from the request text, then from answers). */
-  resolved: { role: string; location: string | null };
+  /** Role, location and seniority as resolved so far (from the request text, then from answers). */
+  resolved: { role: string; location: string | null; seniority?: string | null };
   /** Clarifying rounds asked so far (0, 1 or 2). */
   round: number;
   /** Questions waiting for an answer (also mirrored into record.questions). */
@@ -29,10 +29,12 @@ export interface StoredRun {
   assumptions: string[];
   /** Steps completed at the last checkpoint (interrupt, done or error). */
   timings: NodeTiming[];
+  /** Mock-only: number-validator lines to show for this run, as write_brief logs them. */
+  validatorErrors?: string[];
 }
 
 /** Bump the version when the seed runs change, so browsers reseed. */
-const STORAGE_KEY = "scout-mock-runs-v2";
+const STORAGE_KEY = "scout-mock-runs-v3";
 
 /** Used during server rendering and when localStorage is unavailable. */
 let memoryStore: Record<string, StoredRun> | null = null;
@@ -88,10 +90,11 @@ const FULL_TIMINGS: NodeTiming[] = [
   { node: "fetch_agent", ms: 1490 },
   { node: "tools", ms: 2168 },
   { node: "collect_postings", ms: 34 },
-  { node: "compute_stats", ms: 21 },
-  { node: "analyse_batch", ms: 2410 },
+  // Batch timings are filled in from the run's batches when its detail is built.
+  { node: "analyse_batch_1", ms: 7400 },
   { node: "merge_analysis", ms: 8 },
-  { node: "write_brief", ms: 3920 },
+  { node: "compute_stats", ms: 21 },
+  { node: "write_brief", ms: 5920 },
   { node: "render", ms: 6 },
 ];
 
@@ -133,6 +136,24 @@ function seedRuns(): Record<string, StoredRun> {
       }),
       scenario: "clear",
       resolved: { role: "Data Analyst", location: "Bangalore" },
+      round: 0,
+      pendingQuestions: [],
+      qaLog: [],
+      assumptions: [],
+      timings: FULL_TIMINGS,
+      validatorErrors: [
+        "validator: dropped a sentence with unsupported numbers (42%): 'Around 42% of roles offer hybrid work.'",
+      ],
+    },
+    {
+      record: record({
+        run_id: "c3f08a6d-2b91-4e57-a4c8-6e1d7b3f9a20",
+        request_text: "Fresher Data Analyst, Pune",
+        created_at: "2026-12-14T06:48:20.000Z",
+        updated_at: "2026-12-14T06:49:02.000Z",
+      }),
+      scenario: "clear",
+      resolved: { role: "Data Analyst", location: "Pune", seniority: "fresher" },
       round: 0,
       pendingQuestions: [],
       qaLog: [],

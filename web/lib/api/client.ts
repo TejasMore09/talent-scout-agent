@@ -7,6 +7,7 @@ import { USE_MOCKS } from "@/lib/config";
 import { httpClient } from "@/lib/api/http-client";
 import { mockClient } from "@/lib/mocks/mock-client";
 import type {
+  BriefDocument,
   ResumeRunRequest,
   RunDetail,
   RunEvent,
@@ -34,6 +35,10 @@ export interface ScoutClient {
   getRun(runId: string): Promise<RunDetail>;
   /** GET /runs?limit= (newest first) */
   listRuns(limit?: number): Promise<RunRecord[]>;
+  /** GET /runs/{id}/brief.json: the brief plus its stats. 409 brief_not_ready until there is a brief. */
+  getBriefJson(runId: string): Promise<BriefDocument>;
+  /** GET /runs/{id}/brief.md: the brief as Markdown. 409 brief_not_ready until there is a brief. */
+  getBriefMarkdown(runId: string): Promise<string>;
   /** GET /runs/{id}/stream (SSE): runs the graph until it pauses, finishes or fails. */
   streamRun(runId: string, handlers: RunStreamHandlers): CloseStream;
 }

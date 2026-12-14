@@ -1,25 +1,33 @@
 /**
  * Realistic, deterministic fixture data for mock mode.
  *
- * Postings are generated from a seed (the run id). Stats, evidence, skills and the brief
- * are then computed from those postings with the same rules as the backend
- * (src/scout/analysis.py: confidence thresholds, outlook points and guard, pay note).
- * So every number in a mock brief matches its evidence. Mock-only: the real numbers
- * come from the Python backend.
+ * Postings, and the batch analysis's reading of each one, are generated from a seed (the
+ * run id). Stats, evidence, skills, seniority, the recommendation and the brief are then
+ * computed from them with the same rules as the backend (src/scout/analysis.py and
+ * nodes/brief.py), so every number in a mock brief matches its evidence. Mock-only: the
+ * real numbers come from the Python backend.
  */
 import { formatMoney, formatPercent, plural } from "@/lib/format";
 import type {
+  BatchResult,
   BriefRunNotes,
   Confidence,
   ConfidenceKind,
   FxConversion,
+  Insight,
   MarketBrief,
   OutlookAssessment,
   OutlookRating,
+  OutlookSignal,
   PayPeriod,
   PayStats,
   Posting,
+  PostingAnalysis,
+  PostingPay,
+  RecommendationStats,
   SalaryBucket,
+  SeniorityLevel,
+  SeniorityStats,
   SkillCount,
   Stats,
 } from "@/lib/api/types";
@@ -65,6 +73,8 @@ interface CountryProfile {
   companies: readonly string[];
   /** Other cities, used when the search falls back to country-wide postings. */
   cities: readonly string[];
+  /** Places abroad that local job boards advertise for: those postings are excluded as overseas. */
+  overseas: readonly string[];
   /** Typical annual pay range (local currency) for a mid-level professional role. */
   salary: { min: number; max: number };
   /** Rounding unit for generated annual salaries. */
@@ -82,6 +92,7 @@ const COUNTRY_PROFILES: Record<string, CountryProfile> = {
       "Target India", "Meesho", "Zeta",
     ],
     cities: ["Mumbai", "Chennai", "Visakhapatnam", "Kandla, Gujarat", "Pune"],
+    overseas: ["Dubai, UAE", "Doha, Qatar", "Muscat, Oman"],
     salary: { min: 600_000, max: 2_600_000 },
     salaryStep: 10_000,
     periodMix: [["monthly", 0.3], ["annual", 0.7]],
@@ -93,6 +104,7 @@ const COUNTRY_PROFILES: Record<string, CountryProfile> = {
       "Expedia Group", "Bumble", "Atlassian", "IBM", "Tesla", "Whole Foods Market", "Workrise",
     ],
     cities: ["Houston, TX", "New Orleans, LA", "Seattle, WA", "Norfolk, VA"],
+    overseas: ["Toronto, Canada", "Mexico City, Mexico"],
     salary: { min: 85_000, max: 175_000 },
     salaryStep: 1_000,
     periodMix: [["hourly", 0.15], ["annual", 0.85]],
@@ -104,6 +116,7 @@ const COUNTRY_PROFILES: Record<string, CountryProfile> = {
       "Wise", "Lloyds Banking Group", "Sainsbury's", "Arcadis",
     ],
     cities: ["Aberdeen", "Liverpool", "Southampton", "Glasgow"],
+    overseas: ["Dublin, Ireland", "Amsterdam, Netherlands"],
     salary: { min: 38_000, max: 92_000 },
     salaryStep: 500,
     periodMix: [["daily", 0.1], ["hourly", 0.05], ["annual", 0.85]],
@@ -181,8 +194,8 @@ const ENGINEERING_SKILLS: readonly SkillWeight[] = [
   ["Java", 0.22], ["Go", 0.14],
 ];
 const TRADES_SKILLS: readonly SkillWeight[] = [
-  ["Commercial diving certificate", 0.72], ["MIG/TIG welding", 0.66], ["Offshore safety (BOSIET)", 0.48],
-  ["NDT inspection", 0.4], ["Rigging", 0.3], ["Hydraulic tools", 0.26],
+  ["Commercial diving certificate", 0.72], ["MIG welding", 0.66], ["TIG welding", 0.5], ["Offshore safety (BOSIET)", 0.48],
+  ["NDT inspection", 0.4], ["Rigging", 0.3], ["Hydraulic tools", 0.26], ["Arc welding", 0.2],
 ];
 const GENERAL_SKILLS: readonly SkillWeight[] = [
   ["Communication", 0.56], ["Stakeholder management", 0.5], ["Project management", 0.41],
@@ -199,12 +212,22 @@ function skillPoolFor(role: string): readonly SkillWeight[] {
 }
 
 /** Title variants and how senior each one pays relative to the base range. */
-function titleVariantsFor(role: string): readonly (readonly [title: string, payFactor: number])[] {
-  return [
+function titleVariantsFor(role: string, juniorAsked: boolean): readonly (readonly [title: string, payFactor: number])[] {
+  const variants: (readonly [string, number])[] = [
     [role, 1], [role, 1], [`Senior ${role}`, 1.3], [`Senior ${role}`, 1.3],
     [`${role} II`, 1.12], [`Lead ${role}`, 1.5], [`Junior ${role}`, 0.72], [`Associate ${role}`, 0.8],
   ];
+  // Entry-level ads exist, but are a minority: the seniority insight shows how few.
+  if (juniorAsked) variants.push([`Graduate ${role}`, 0.65], [`${role} Trainee`, 0.6]);
+  return variants;
 }
+
+/** Titles that pass the title filter but are another job (the analysis marks them not relevant). */
+const UNRELATED_TITLE_TEMPLATES: readonly ((role: string) => string)[] = [
+  (role) => `${role} Trainer`,
+  (role) => `${role} Recruiter`,
+  (role) => `${role} Course Instructor`,
+];
 
 const DESCRIPTION_TEMPLATES: readonly ((title: string, company: string, skills: string) => string)[] = [
   (title, company, skills) =>
@@ -215,19 +238,72 @@ const DESCRIPTION_TEMPLATES: readonly ((title: string, company: string, skills: 
     `We're looking for a ${title} with hands-on experience in ${skills}. Hybrid, ${company}…`,
 ];
 
-// ---------- Postings ----------
+// ---------- Seniority words (as analysis.py) ----------
 
-/** What the backend's pay analysis would conclude about one posting. */
+const LEVEL_WORDS: Record<Exclude<SeniorityLevel, "unknown">, ReadonlySet<string>> = {
+  intern: new Set(["intern", "interns", "internship", "trainee", "apprentice"]),
+  junior: new Set([
+    "junior", "jr", "fresher", "freshers", "graduate", "grad", "entry", "entry-level", "beginner", "associate",
+  ]),
+  mid: new Set(["mid", "mid-level", "intermediate", "experienced"]),
+  senior: new Set(["senior", "sr", "lead", "principal", "staff", "head", "expert"]),
+};
+
+/** Words that describe the level, not the job: removed from recommended titles. */
+const SENIORITY_WORDS = new Set([
+  "junior", "jr", "senior", "sr", "fresher", "freshers", "graduate", "trainee", "entry", "entry-level",
+  "mid", "mid-level", "experienced", "i", "ii", "iii", "iv",
+]);
+const WORK_MODE_WORDS = new Set(["remote", "hybrid", "onsite", "on-site", "wfh"]);
+const LEVEL_PHRASES = /\b(entry[\s-]level|mid[\s-]level|work\s+from\s+home)\b/gi;
+
+function wordKey(word: string): string {
+  return word.toLowerCase().replace(/[^a-z0-9+#-]/g, "").replace(/^-+|-+$/g, "");
+}
+
+/** "fresher" → junior, "lead" → senior; null if the words name no level. */
+export function levelForWord(text: string): SeniorityLevel | null {
+  const words = text
+    .replace(LEVEL_PHRASES, (match) => match.replace(/\s/g, "-"))
+    .split(/\s+/)
+    .map(wordKey);
+  for (const level of ["intern", "junior", "senior", "mid"] as const) {
+    if (words.some((word) => LEVEL_WORDS[level].has(word))) return level;
+  }
+  return null;
+}
+
+/** The code fallback: a level from title words only. */
+function seniorityFromTitle(title: string): SeniorityLevel {
+  const level = levelForWord(title.replace(/-/g, " ").replace("Sr.", "Sr"));
+  return level ?? (/\b(I|1)\b/.test(title) ? "junior" : "unknown");
+}
+
+/** "Sr. Data Analyst - Bangalore (Hybrid)" → "Data Analyst". */
+function normaliseTitle(title: string): string {
+  const cut = title.replace(/\s*([-–—|:]|\(|\[|,).*$/, "").trim() || title;
+  const words = cut
+    .replace(LEVEL_PHRASES, " ")
+    .split(/\s+/)
+    .filter((word) => word && !SENIORITY_WORDS.has(wordKey(word)) && !WORK_MODE_WORDS.has(wordKey(word)));
+  const stripped = words.join(" ").replace(/^[\s\-–,/|()]+|[\s\-–,/|()]+$/g, "");
+  return (stripped || cut).split(/\s+/).join(" ");
+}
+
+// ---------- Postings and their analysis ----------
+
+/** What the backend's pay analysis concludes about one posting. */
 type PayKind = "disclosed" | "predicted" | "none";
 
 /** A generated posting plus what the analysis steps would extract from it. */
 export interface GeneratedPosting {
   posting: Posting;
-  skills: string[];
+  /** The batch analysis's reading (relevance, overseas, level, skills). */
+  analysis: PostingAnalysis;
   payKind: PayKind;
-  /** Detected period of a disclosed salary. */
+  /** Detected period of a disclosed salary; null if not disclosed or excluded. */
   period: PayPeriod | null;
-  /** Annualised disclosed midpoint in local currency; null if not disclosed or implausible. */
+  /** Annualised disclosed midpoint in local currency; null if not disclosed or excluded. */
   annualLocal: number | null;
 }
 
@@ -237,7 +313,9 @@ export interface MarketContext {
   country: string;
   localCurrency: string;
   requestedCurrency: string | null;
-  /** ISO time the stats are computed at; postings are dated in the 30 days before it. */
+  /** The seniority the user asked for ("fresher"); never a search term. */
+  requestedSeniority: string | null;
+  /** ISO time the stats are computed at; postings are dated before it. */
   asOf: string;
   /** Seed for the generator (the run id). */
   seed: string;
@@ -260,20 +338,50 @@ function pickPeriod(random: Random, mix: CountryProfile["periodMix"]): PayPeriod
   return "annual";
 }
 
+/** What kind of posting to generate: the role here, another job, or the role abroad. */
+type PostingKind = "relevant" | "unrelated" | "overseas";
+
+function shuffled<T>(random: Random, items: T[]): T[] {
+  const copy = [...items];
+  for (let index = copy.length - 1; index > 0; index -= 1) {
+    const other = Math.floor(random() * (index + 1));
+    [copy[index], copy[other]] = [copy[other], copy[index]];
+  }
+  return copy;
+}
+
+/** The LLM's level for a title: the title's words when they say, else a plausible reading of the ad. */
+function analysedLevel(random: Random, title: string): SeniorityLevel {
+  const fromTitle = seniorityFromTitle(title);
+  if (fromTitle !== "unknown") return fromTitle;
+  const roll = random();
+  return roll < 0.45 ? "mid" : roll < 0.8 ? "unknown" : "junior";
+}
+
 export function generatePostings(context: MarketContext): GeneratedPosting[] {
   const random = createRandom(context.seed);
   const profile = COUNTRY_PROFILES[context.country] ?? COUNTRY_PROFILES.us;
   const skillPool = skillPoolFor(context.role);
-  const titles = titleVariantsFor(context.role);
+  const juniorAsked = context.requestedSeniority !== null && levelForWord(context.requestedSeniority) === "junior";
+  const titles = titleVariantsFor(context.role, juniorAsked);
   const locations = context.scarce
     ? profile.cities
     : [context.location, context.location, context.location, `${context.location} (Hybrid)`];
-  const count = context.scarce ? 7 : 44 + Math.floor(random() * 18);
+  const relevantCount = context.scarce ? 7 : 40 + Math.floor(random() * 16);
+  const unrelatedCount = context.scarce ? 1 : 3 + Math.floor(random() * 5);
+  const overseasCount = context.scarce ? 3 : random() < 0.4 ? 1 : 0;
+  const kinds = shuffled(random, [
+    ...Array<PostingKind>(relevantCount).fill("relevant"),
+    ...Array<PostingKind>(unrelatedCount).fill("unrelated"),
+    ...Array<PostingKind>(overseasCount).fill("overseas"),
+  ]);
   const asOf = new Date(context.asOf).getTime();
   const idBase = 4_700_000_000 + (hashString(context.seed) % 1_000_000) * 100;
+  let forcedLeft = context.scarce ? 2 : 0; // scarce runs: the first 2 relevant ads disclose pay
 
-  return Array.from({ length: count }, (_, index): GeneratedPosting => {
-    const [title, payFactor] = pick(random, titles);
+  return kinds.map((kind, index): GeneratedPosting => {
+    const [variant, payFactor] = pick(random, titles);
+    const title = kind === "unrelated" ? pick(random, UNRELATED_TITLE_TEMPLATES)(context.role) : variant;
     const company = random() < 0.04 ? null : pick(random, profile.companies);
     const daysOld = Math.floor(random() ** 1.6 * (context.scarce ? 80 : 30)); // skewed towards recent ads
     const hasDate = random() > 0.03;
@@ -281,17 +389,19 @@ export function generatePostings(context: MarketContext): GeneratedPosting[] {
       ? new Date(asOf - daysOld * DAY_MS - Math.floor(random() * DAY_MS)).toISOString()
       : null;
 
-    const skills = [...new Set(skillPool.filter(([, share]) => random() < share).map(([skill]) => skill))];
-    if (skills.length < 2) skills.push(skillPool[0][0], skillPool[1][0]);
-    const uniqueSkills = [...new Set(skills)];
+    const pool = kind === "unrelated" ? GENERAL_SKILLS : skillPool;
+    const picked = [...new Set(pool.filter(([, share]) => random() < share).map(([skill]) => skill))];
+    const skills = picked.length >= 2 ? picked : [...new Set([...picked, pool[0][0], pool[1][0]])];
 
-    // Scarce markets: the first two ads always disclose pay, so the "based on only N" note shows.
-    const roll = context.scarce && index < 2 ? 0 : random();
+    // So the "based on only N postings" note shows, scarce runs force a couple of disclosed salaries.
+    const forcedPay = kind === "relevant" && forcedLeft > 0;
+    if (forcedPay) forcedLeft -= 1;
+    const roll = forcedPay ? 0 : random();
     const payKind: PayKind = roll < 0.4 ? "disclosed" : roll < 0.8 ? "predicted" : "none";
     const annual = between(random, profile.salary.min, profile.salary.max) * payFactor;
     const period = payKind === "disclosed" ? pickPeriod(random, profile.periodMix) : null;
     // A few disclosed ranges are unusable (max > 8x min), as on real job boards.
-    const ambiguous = payKind === "disclosed" && !(context.scarce && index < 2) && random() < 0.06;
+    const ambiguous = payKind === "disclosed" && !forcedPay && random() < 0.06;
 
     let salaryMin: number | null = null;
     let salaryMax: number | null = null;
@@ -309,22 +419,34 @@ export function generatePostings(context: MarketContext): GeneratedPosting[] {
         ? ((salaryMin + salaryMax) / 2) * PERIOD_MULTIPLIER[period]
         : null;
 
+    // Now and then the LLM skips a posting: code fills it in (relevant, level from title, no skills).
+    const skipped = kind === "relevant" && !context.scarce && random() < 0.025;
+    const id = String(idBase + index);
+    const location = kind === "overseas" ? pick(random, profile.overseas) : pick(random, locations);
     const template = pick(random, DESCRIPTION_TEMPLATES);
     const payText = period && period !== "annual" ? ` Pay quoted ${PERIOD_TEXT[period]}.` : "";
-    const id = String(idBase + index);
 
     return {
-      skills: uniqueSkills,
       payKind,
       period: annualLocal === null ? null : period,
       annualLocal,
+      analysis: skipped
+        ? { id, relevant: true, overseas: false, seniority_level: seniorityFromTitle(title), skills: [], source: "code" }
+        : {
+            id,
+            relevant: kind !== "unrelated",
+            overseas: kind === "overseas",
+            seniority_level: analysedLevel(random, title),
+            skills,
+            source: "llm",
+          },
       posting: {
         id,
         title,
         company,
-        location: pick(random, locations),
+        location,
         created,
-        description: template(title, company ?? "This employer", uniqueSkills.slice(0, 3).join(", ")) + payText,
+        description: template(title, company ?? "This employer", skills.slice(0, 3).join(", ")) + payText,
         salary_min: salaryMin,
         salary_max: salaryMax,
         salary_is_predicted: payKind === "predicted",
@@ -333,6 +455,72 @@ export function generatePostings(context: MarketContext): GeneratedPosting[] {
       },
     };
   });
+}
+
+/** The postings every stat is computed on: relevant and not overseas. */
+export function relevantPostings(generated: readonly GeneratedPosting[]): GeneratedPosting[] {
+  return generated.filter((item) => item.analysis.relevant && !item.analysis.overseas);
+}
+
+// ---------- Batch analysis (parallel Send branches) ----------
+
+const BATCH_SIZE = 25;
+
+/** Balanced batches of at most BATCH_SIZE postings, in posting order, with mock durations. */
+export function buildBatches(generated: readonly GeneratedPosting[], seed: string): BatchResult[] {
+  if (generated.length === 0) return [];
+  const random = createRandom(`${seed}:batches`);
+  const count = Math.ceil(generated.length / BATCH_SIZE);
+  const base = Math.floor(generated.length / count);
+  const extra = generated.length % count;
+  const batches: BatchResult[] = [];
+  let start = 0;
+  for (let index = 1; index <= count; index += 1) {
+    const size = base + (index <= extra ? 1 : 0);
+    const postings = generated.slice(start, start + size).map((item) => item.analysis);
+    start += size;
+    batches.push({
+      index,
+      count,
+      size,
+      ms: 6200 + Math.floor(random() * 2400),
+      analysed_by_llm: postings.filter((item) => item.source === "llm").length,
+      postings,
+    });
+  }
+  return batches;
+}
+
+/** "Batch 2/4: 21 postings → 17 relevant, 0 overseas (7.6 s)", as analyse_batch writes it. */
+export function batchNote(batch: BatchResult): string {
+  const relevant = batch.postings.filter((item) => item.relevant && !item.overseas).length;
+  const overseas = batch.postings.filter((item) => item.overseas).length;
+  return (
+    `Batch ${batch.index}/${batch.count}: ${batch.size} postings → ${relevant} relevant, ` +
+    `${overseas} overseas (${(batch.ms / 1000).toFixed(1)} s)`
+  );
+}
+
+/** The errors analyse_batch logs when the LLM skipped postings. */
+export function batchErrors(batch: BatchResult): string[] {
+  const skipped = batch.size - batch.analysed_by_llm;
+  return skipped > 0
+    ? [
+        `analyse_batch ${batch.index}/${batch.count}: LLM skipped ${skipped} postings; ` +
+          "kept as relevant, level from title, skills not read",
+      ]
+    : [];
+}
+
+/** merge_analysis's note. */
+export function mergeNote(generated: readonly GeneratedPosting[]): string {
+  const kept = relevantPostings(generated).length;
+  const overseas = generated.filter((item) => item.analysis.overseas).length;
+  const unrelated = generated.filter((item) => !item.analysis.overseas && !item.analysis.relevant).length;
+  return (
+    `Relevance: ${generated.length} analysed → ${kept} relevant. Excluded ${overseas} overseas ` +
+    `postings and ${unrelated} not relevant to the role.`
+  );
 }
 
 // ---------- Stats (computed from postings, with evidence) ----------
@@ -365,6 +553,7 @@ export function percentile(sorted: readonly number[], fraction: number): number 
 }
 
 const round2 = (value: number): number => Math.round(value * 100) / 100;
+const round4 = (value: number): number => Math.round(value * 10000) / 10000;
 
 /** Equal-width histogram over annual values; the last bucket includes its upper edge. */
 function salaryBuckets(pairs: [id: string, value: number][], evidence: EvidenceRecorder, bucketCount = 6): SalaryBucket[] {
@@ -397,6 +586,12 @@ const PAY_MEDIUM = 8;
 const COUNT_HIGH = 30;
 const COUNT_MEDIUM = 10;
 const LIMITED_POSTINGS = 10;
+const OUTLOOK_MAX_POINTS: Record<OutlookSignal, number> = { kept: 2, share_7d: 2, distinct_employers: 2, pay_spread: 1 };
+const RATING_BANDS: Record<OutlookRating, [number, number]> = {
+  Favourable: [0, 2],
+  Competitive: [3, 4],
+  "Hard to fill": [5, 7],
+};
 
 /** (level, reason), exactly as the backend's confidence_for. */
 export function confidenceFor(
@@ -424,7 +619,7 @@ function outlookPoints(kept: number, share7d: number, distinctEmployers: number,
   };
 }
 
-/** Favourable (0-2) / Competitive (3-4) / Hard to fill (5-7), with the backend's low-evidence guard. */
+/** The rating from the bands, with the backend's low-evidence guard. */
 function outlookRating(
   kept: number,
   share7d: number,
@@ -435,7 +630,10 @@ function outlookRating(
 ): OutlookAssessment {
   const points = outlookPoints(kept, share7d, distinctEmployers, paySpread);
   const total = Object.values(points).reduce((sum, value) => sum + value, 0);
-  let rating: OutlookRating = total >= 5 ? "Hard to fill" : total >= 3 ? "Competitive" : "Favourable";
+  let rating: OutlookRating =
+    (Object.keys(RATING_BANDS) as OutlookRating[]).find(
+      (name) => RATING_BANDS[name][0] <= total && total <= RATING_BANDS[name][1],
+    ) ?? "Hard to fill";
   const limited = kept < LIMITED_POSTINGS || countryFallback;
   let basis: string;
   if (!limited) {
@@ -457,21 +655,37 @@ function outlookRating(
     signals: { kept, share_7d: share7d, distinct_employers: distinctEmployers, pay_spread: paySpread },
     limited_data: limited,
     basis,
+    max_points: { ...OUTLOOK_MAX_POINTS },
+    rating_bands: { ...RATING_BANDS },
   };
 }
 
-function payStats(generated: readonly GeneratedPosting[], context: MarketContext, evidence: EvidenceRecorder): PayStats {
+function payStats(kept: readonly GeneratedPosting[], context: MarketContext, evidence: EvidenceRecorder): PayStats {
   const fx = fxConversion(context.localCurrency, context.requestedCurrency);
   const rate = fx?.rate ?? 1;
   const ids = (items: readonly GeneratedPosting[]): string[] => items.map((item) => item.posting.id);
 
-  const disclosed = generated.filter((item) => item.payKind === "disclosed");
-  const predicted = generated.filter((item) => item.payKind === "predicted");
-  const noPay = generated.filter((item) => item.payKind === "none");
+  const disclosed = kept.filter((item) => item.payKind === "disclosed");
+  const predicted = kept.filter((item) => item.payKind === "predicted");
+  const noPay = kept.filter((item) => item.payKind === "none");
   const used = disclosed.filter((item) => item.annualLocal !== null);
   const excluded = disclosed.filter((item) => item.annualLocal === null);
   const pairs: [string, number][] = used.map((item) => [item.posting.id, (item.annualLocal ?? 0) * rate]);
   const usedIds = ids(used);
+
+  // Every disclosed salary, as the pay stats read it (estimates and no-pay postings are absent).
+  const byPosting: Record<string, PostingPay> = {};
+  for (const item of disclosed) {
+    const id = item.posting.id;
+    byPosting[id] =
+      item.annualLocal === null
+        ? { period: null, annual: null, used: false }
+        : {
+            period: item.period,
+            annual: evidence.value(`pay.by_posting.${id}.annual`, round2(item.annualLocal * rate), [id]),
+            used: true,
+          };
+  }
 
   const periods: PayStats["periods"] = {};
   for (const period of ["hourly", "daily", "monthly", "annual"] as const) {
@@ -483,8 +697,9 @@ function payStats(generated: readonly GeneratedPosting[], context: MarketContext
   const q1 = percentile(sorted, 0.25);
   const q2 = percentile(sorted, 0.5);
   const q3 = percentile(sorted, 0.75);
-  const spread = sorted.length >= 2 && q1 !== null && q3 !== null && q1 > 0 ? Math.round((q3 / q1) * 1000) / 1000 : null;
-  const share = generated.length === 0 ? 0 : disclosed.length / generated.length;
+  const spread =
+    sorted.length >= 2 && q1 !== null && q3 !== null && q1 > 0 ? Math.round((q3 / q1) * 1000) / 1000 : null;
+  const share = kept.length === 0 ? 0 : disclosed.length / kept.length;
 
   return {
     currency: fx ? fx.to_currency : context.localCurrency,
@@ -492,12 +707,12 @@ function payStats(generated: readonly GeneratedPosting[], context: MarketContext
     disclosed_count: evidence.count("pay.disclosed_count", ids(disclosed)),
     predicted_only_count: evidence.count("pay.predicted_only_count", ids(predicted)),
     no_pay_count: evidence.count("pay.no_pay_count", ids(noPay)),
-    disclosure_share: evidence.value("pay.disclosure_share", Math.round(share * 10000) / 10000, ids(generated)),
+    disclosure_share: kept.length === 0 ? 0 : evidence.value("pay.disclosure_share", round4(share), ids(kept)),
     used_count: evidence.count("pay.used_count", usedIds),
     excluded_implausible: evidence.count("pay.excluded_implausible", ids(excluded)),
     periods,
-    median: evidence.value("pay.median", q2 === null ? null : round2(q2), usedIds),
     p25: evidence.value("pay.p25", q1 === null ? null : round2(q1), usedIds),
+    median: evidence.value("pay.median", q2 === null ? null : round2(q2), usedIds),
     p75: evidence.value("pay.p75", q3 === null ? null : round2(q3), usedIds),
     spread: evidence.value("pay.spread", spread, usedIds),
     distribution: salaryBuckets(pairs, evidence),
@@ -508,6 +723,118 @@ function payStats(generated: readonly GeneratedPosting[], context: MarketContext
         : used.length === 0
           ? "no disclosed pay"
           : null,
+    by_posting: byPosting,
+  };
+}
+
+/** Top skills (each once per posting) and how many postings had any skill read. */
+function skillStats(kept: readonly GeneratedPosting[], evidence: EvidenceRecorder): [SkillCount[], number] {
+  const bySkill = new Map<string, string[]>();
+  const withSkills: string[] = [];
+  for (const { posting, analysis } of kept) {
+    if (analysis.skills.length === 0) continue;
+    withSkills.push(posting.id);
+    for (const skill of new Set(analysis.skills)) bySkill.set(skill, [...(bySkill.get(skill) ?? []), posting.id]);
+  }
+  const ranked = [...bySkill.entries()]
+    .sort((a, b) => b[1].length - a[1].length || a[0].toLowerCase().localeCompare(b[0].toLowerCase()))
+    .slice(0, 10);
+  const skills = ranked.map(([skill, ids], index) => {
+    const count = evidence.count(`skills.${index}.count`, ids);
+    return {
+      skill,
+      count,
+      share: evidence.value(`skills.${index}.share`, round4(count / kept.length), ids),
+      posting_ids: ids,
+    };
+  });
+  return [skills, evidence.count("postings_with_skills", withSkills)];
+}
+
+/** Share of relevant postings at the level the user asked for; null if no level was asked. */
+function seniorityStats(
+  kept: readonly GeneratedPosting[],
+  requested: string | null,
+  evidence: EvidenceRecorder,
+): SeniorityStats | null {
+  const level = requested ? levelForWord(requested) : null;
+  if (level === null || kept.length === 0) return null;
+  const byLevel: Record<SeniorityLevel, string[]> = { intern: [], junior: [], mid: [], senior: [], unknown: [] };
+  for (const { posting, analysis } of kept) byLevel[analysis.seniority_level].push(posting.id);
+  const matched = byLevel[level];
+  const counts = {} as Record<SeniorityLevel, number>;
+  for (const name of Object.keys(byLevel) as SeniorityLevel[]) {
+    counts[name] = evidence.count(`seniority.counts.${name}`, byLevel[name]);
+  }
+  const share = round4(matched.length / kept.length);
+  return {
+    requested: requested ?? "",
+    level,
+    counts,
+    matched: evidence.count("seniority.matched", matched),
+    share_requested: matched.length > 0 ? evidence.value("seniority.share_requested", share, matched) : 0,
+  };
+}
+
+/** Round P25–P75 for a job ad: INR in lakhs (one decimal), others to 1k (5k above 100k). */
+function roundBand(low: number, high: number, currency: string): [number, number, string] {
+  if (currency === "INR") {
+    const lo = Math.round(low / 1e4) / 10;
+    const hi = Math.round(high / 1e4) / 10;
+    const text = lo === hi ? `INR ${lo.toFixed(1)} lakh` : `INR ${lo.toFixed(1)}–${hi.toFixed(1)} lakh`;
+    return [lo * 1e5, hi * 1e5, `${text} per year`];
+  }
+  const step = high >= 100_000 ? 5_000 : 1_000;
+  const lo = Math.round(low / step) * step;
+  const hi = Math.round(high / step) * step;
+  const k = (value: number): string => `${Math.round(value / 1000).toLocaleString("en-US")}k`;
+  const text = lo === hi ? `${currency} ${k(lo)}` : `${currency} ${k(lo)}–${k(hi)}`;
+  return [lo, hi, `${text} per year`];
+}
+
+/** Title, salary band and lead skills, all from computed numbers. */
+function recommendationStats(
+  kept: readonly GeneratedPosting[],
+  pay: PayStats,
+  payConfidence: Confidence,
+  skills: readonly SkillCount[],
+  evidence: EvidenceRecorder,
+): RecommendationStats {
+  const groups = new Map<string, { spellings: Map<string, number>; ids: string[] }>();
+  for (const { posting } of kept) {
+    const name = normaliseTitle(posting.title);
+    const group = groups.get(name.toLowerCase()) ?? { spellings: new Map<string, number>(), ids: [] };
+    group.spellings.set(name, (group.spellings.get(name) ?? 0) + 1);
+    group.ids.push(posting.id);
+    groups.set(name.toLowerCase(), group);
+  }
+  // Most postings first; ties go to the shorter title, then alphabetical.
+  const best = [...groups.entries()].sort(
+    ([keyA, a], [keyB, b]) => b.ids.length - a.ids.length || keyA.length - keyB.length || keyA.localeCompare(keyB),
+  )[0];
+  const jobTitle = best ? [...best[1].spellings.entries()].sort((a, b) => b[1] - a[1])[0][0] : null;
+  const jobTitleCount = best ? evidence.count("recommendation.job_title_count", best[1].ids) : 0;
+
+  let low: number | null = null;
+  let high: number | null = null;
+  let band: string | null = null;
+  if (pay.p25 !== null && pay.p75 !== null) {
+    const usedIds = evidence.paths["pay.median"] ?? [];
+    [low, high, band] = roundBand(pay.p25, pay.p75, pay.currency);
+    evidence.value("recommendation.salary_low", low, usedIds);
+    evidence.value("recommendation.salary_high", high, usedIds);
+    if (payConfidence === "Low") band += ` (low confidence: ${pay.used_count} postings)`;
+  }
+  return {
+    job_title: jobTitle,
+    job_title_count: jobTitleCount,
+    salary_band: band,
+    salary_low: low,
+    salary_high: high,
+    lead_skills: skills
+      .filter((skill) => skill.count >= 2)
+      .slice(0, 5)
+      .map((skill) => skill.skill),
   };
 }
 
@@ -520,26 +847,35 @@ export interface FetchOutcome {
 
 export function computeStats(generated: readonly GeneratedPosting[], context: MarketContext, fetch: FetchOutcome): Stats {
   const evidence = new EvidenceRecorder();
-  const postings = generated.map((item) => item.posting);
-  const allIds = postings.map((posting) => posting.id);
-  const relevant = evidence.count("postings_relevant", allIds);
+  // Overseas and not-relevant postings are excluded from every stat, and counted.
+  const kept = relevantPostings(generated);
+  const overseas = generated.filter((item) => item.analysis.overseas).map((item) => item.posting.id);
+  const unrelated = generated
+    .filter((item) => !item.analysis.overseas && !item.analysis.relevant)
+    .map((item) => item.posting.id);
+  const postings = kept.map((item) => item.posting);
+  const relevant = evidence.count("postings_relevant", postings.map((posting) => posting.id));
 
   // Recency: cumulative buckets, plus older and unknown dates.
   const asOfMs = new Date(context.asOf).getTime();
   const dated = postings.filter((posting) => posting.created !== null);
+  const age = (posting: Posting): number => asOfMs - new Date(posting.created ?? 0).getTime();
   const within = (days: number): string[] =>
-    dated.filter((posting) => asOfMs - new Date(posting.created ?? 0).getTime() <= days * DAY_MS).map((posting) => posting.id);
+    dated.filter((posting) => age(posting) <= days * DAY_MS).map((posting) => posting.id);
   const le7 = within(7);
-  const share7d = dated.length === 0 ? 0 : Math.round((le7.length / dated.length) * 10000) / 10000;
+  const share7d = dated.length === 0 ? 0 : round4(le7.length / dated.length);
   const recency: Stats["recency"] = {
     le_7d: evidence.count("recency.le_7d", le7),
     le_14d: evidence.count("recency.le_14d", within(14)),
     le_30d: evidence.count("recency.le_30d", within(30)),
     older: evidence.count(
       "recency.older",
-      dated.filter((posting) => asOfMs - new Date(posting.created ?? 0).getTime() > 30 * DAY_MS).map((posting) => posting.id),
+      dated.filter((posting) => age(posting) > 30 * DAY_MS).map((posting) => posting.id),
     ),
-    unknown_date: evidence.count("recency.unknown_date", postings.filter((p) => p.created === null).map((p) => p.id)),
+    unknown_date: evidence.count(
+      "recency.unknown_date",
+      postings.filter((posting) => posting.created === null).map((posting) => posting.id),
+    ),
     share_7d: dated.length === 0 ? 0 : evidence.value("recency.share_7d", share7d, dated.map((posting) => posting.id)),
   };
 
@@ -562,16 +898,17 @@ export function computeStats(generated: readonly GeneratedPosting[], context: Ma
     count: evidence.count(`top_employers.${index}.count`, group.ids),
     posting_ids: group.ids,
   }));
-  const named = ranked.flatMap((group) => group.ids);
-  const distinct = groups.size === 0 ? 0 : evidence.value("distinct_employers", groups.size, named);
+  const distinct =
+    groups.size === 0 ? 0 : evidence.value("distinct_employers", groups.size, ranked.flatMap((group) => group.ids));
 
-  const pay = payStats(generated, context, evidence);
+  const pay = payStats(kept, context, evidence);
+  const [skills, withSkills] = skillStats(kept, evidence);
 
   const broadened = fetch.fetchAttempts > 1;
   const twice = fetch.fetchAttempts - 1 >= 2;
   const [demand, demandWhy] = confidenceFor(relevant, "demand", twice, fetch.countryFallback);
   const [payLevel, payWhy] = confidenceFor(pay.used_count, "pay", twice, fetch.countryFallback);
-  const [skills, skillsWhy] = confidenceFor(relevant, "skills", twice, fetch.countryFallback);
+  const [skillsLevel, skillsWhy] = confidenceFor(withSkills, "skills", twice, fetch.countryFallback);
   const [outlookLevel, outlookWhy] = confidenceFor(relevant, "outlook", twice, fetch.countryFallback);
   const outlook = outlookRating(relevant, recency.share_7d, distinct, pay.spread, broadened, fetch.countryFallback);
 
@@ -597,112 +934,178 @@ export function computeStats(generated: readonly GeneratedPosting[], context: Ma
     confidence: {
       demand,
       pay: payLevel,
-      skills,
+      skills: skillsLevel,
       outlook: outlookLevel,
       reasons: { demand: demandWhy, pay: payWhy, skills: skillsWhy, outlook: outlookWhy },
     },
     outlook,
+    excluded_overseas: evidence.count("excluded_overseas", overseas),
+    excluded_not_relevant: evidence.count("excluded_not_relevant", unrelated),
+    skills,
+    postings_with_skills: withSkills,
+    seniority: seniorityStats(kept, context.requestedSeniority, evidence),
+    recommendation: recommendationStats(kept, pay, payLevel, skills, evidence),
     evidence: evidence.paths,
   };
 }
 
-/** Counts each skill once per posting; returns the top skills, most mentioned first. */
-export function computeSkills(generated: readonly GeneratedPosting[], limit = 10): SkillCount[] {
-  const counts = new Map<string, number>();
-  for (const { skills } of generated) {
-    for (const skill of new Set(skills)) counts.set(skill, (counts.get(skill) ?? 0) + 1);
-  }
-  const relevant = generated.length;
-  return [...counts.entries()]
-    .map(([skill, count]) => ({ skill, count, share: relevant === 0 ? 0 : count / relevant }))
-    .sort((a, b) => b.count - a.count || a.skill.localeCompare(b.skill))
-    .slice(0, limit);
+// ---------- Brief (wording templated; numbers, confidence and keys from stats) ----------
+
+const LEVEL_ORDER: Record<Confidence, number> = { Low: 0, Medium: 1, High: 2 };
+const NO_BAND = "Not enough disclosed pay to suggest a band";
+
+function lowest(levels: Confidence[]): Confidence {
+  return levels.reduce<Confidence>((low, level) => (LEVEL_ORDER[level] < LEVEL_ORDER[low] ? level : low), "High");
 }
 
-// ---------- Brief (wording templated, numbers from stats) ----------
-
-/** The most common title among the postings: a good default for the job ad. */
-function mostCommonTitle(generated: readonly GeneratedPosting[], fallback: string): string {
-  const counts = new Map<string, number>();
-  for (const { posting } of generated) counts.set(posting.title, (counts.get(posting.title) ?? 0) + 1);
-  const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  return ranked[0]?.[0] ?? fallback;
+/** A fact's level: its dimension's, lowered to what its own posting count supports. */
+function factConfidence(stats: Stats, dimension: "demand" | "pay" | "skills", ownCount?: number): Confidence {
+  const level = stats.confidence[dimension];
+  if (ownCount === undefined) return level;
+  return lowest([level, confidenceFor(ownCount, dimension === "skills" ? "skills" : "demand")[0]]);
 }
 
-export function buildBrief(
-  context: MarketContext,
-  generated: readonly GeneratedPosting[],
-  stats: Stats,
-  skills: readonly SkillCount[],
-  runNotes: BriefRunNotes,
-  countryFallback: boolean,
-): MarketBrief {
-  const money = (value: number): string => formatMoney(value, stats.pay.currency);
-  const { pay, confidence } = stats;
-  // With country-wide postings as a proxy, every insight is Low (contract: country fallback).
-  const capped = (level: Confidence): Confidence => (countryFallback ? "Low" : level);
-  const employers = stats.top_employers.slice(0, 3);
-  const employerPostings = employers.reduce((sum, employer) => sum + employer.count, 0);
-  const topSkills = skills.slice(0, 3);
-  const payRange = pay.p25 !== null && pay.p75 !== null ? `${money(pay.p25)}–${money(pay.p75)}` : null;
-
-  const insights: MarketBrief["insights"] = [
-    {
-      finding: `${plural(stats.postings_relevant, "relevant posting")}; ${stats.recency.le_7d} were posted in the past week.`,
-      confidence: capped(confidence.demand),
-      postings_behind: stats.postings_relevant,
-    },
-  ];
-  if (employers.length > 0) {
-    insights.push({
-      finding: `${employers.map((employer) => `${employer.name} (${employer.count})`).join(", ")} posted the most roles, out of ${stats.distinct_employers} employers.`,
-      confidence: capped(confidence.demand),
-      postings_behind: employerPostings,
-    });
-  }
-  if (pay.median !== null && payRange !== null) {
-    insights.push({
-      finding: `Disclosed pay centres on ${money(pay.median)} a year, with the middle half between ${payRange}${pay.note ? ` (${pay.note})` : ""}.`,
-      confidence: capped(confidence.pay),
-      postings_behind: pay.used_count,
-    });
-  }
-  insights.push({
-    finding: `${formatPercent(pay.disclosure_share)} of postings state a salary; ${pay.predicted_only_count} show only an Adzuna estimate, which is never used.`,
-    confidence: capped(confidence.demand),
-    postings_behind: stats.postings_relevant,
+/** The fact keys the brief may cite, with their confidence (as brief_facts). */
+function factLevels(stats: Stats): Map<string, Confidence> {
+  const facts = new Map<string, Confidence>();
+  const demand = factConfidence(stats, "demand");
+  const pay = factConfidence(stats, "pay");
+  facts.set("postings_relevant", demand);
+  if (stats.excluded_overseas) facts.set("excluded_overseas", demand);
+  facts.set("recency.share_7d", demand);
+  facts.set("distinct_employers", demand);
+  stats.top_employers.slice(0, 3).forEach((employer, index) => {
+    facts.set(`top_employers.${index}.count`, factConfidence(stats, "demand", employer.count));
   });
-  if (topSkills.length >= 3) {
-    insights.push({
-      finding: `${topSkills[0].skill} appears in ${topSkills[0].count} postings (${formatPercent(topSkills[0].share)}), followed by ${topSkills[1].skill} (${topSkills[1].count}) and ${topSkills[2].skill} (${topSkills[2].count}).`,
-      confidence: capped(confidence.skills),
-      postings_behind: topSkills[0].count,
-    });
+  if (stats.pay.median !== null && stats.pay.p25 !== null && stats.pay.p75 !== null) {
+    facts.set("pay.median", pay);
+    facts.set("pay.p25", pay);
   }
+  facts.set("pay.disclosure_share", pay);
+  stats.skills.slice(0, 5).forEach((skill, index) => {
+    facts.set(`skills.${index}.count`, factConfidence(stats, "skills", skill.count));
+  });
+  for (const key of [...facts.keys()]) if (!stats.evidence[key]?.length) facts.delete(key);
+  return facts;
+}
 
+/** Keep only cited keys that are facts; confidence = lowest of them; postings = union of their ids. */
+function groundInsight(finding: string, keys: string[], stats: Stats, facts: Map<string, Confidence>): Insight | null {
+  const valid = keys.filter((key) => facts.has(key));
+  if (valid.length === 0) return null;
+  const ids = new Set(valid.flatMap((key) => stats.evidence[key]));
+  return {
+    finding,
+    evidence_keys: valid,
+    confidence: lowest(valid.map((key) => facts.get(key) ?? "Low")),
+    postings_behind: ids.size,
+  };
+}
+
+/** Written in code: the share of postings at the level the user asked for. */
+function seniorityInsight(stats: Stats): Insight | null {
+  const seniority = stats.seniority;
+  if (!seniority || !stats.postings_relevant) return null;
+  const lead = seniority.share_requested < 0.25 ? "Only " : "";
+  return {
+    finding:
+      `${lead}${formatPercent(seniority.share_requested)} of relevant postings (${seniority.matched} of ` +
+      `${stats.postings_relevant}) target ${seniority.level}-level candidates ('${seniority.requested}' requested)`,
+    evidence_keys: seniority.matched ? ["seniority.share_requested"] : [],
+    confidence: stats.confidence.demand,
+    postings_behind: seniority.matched,
+  };
+}
+
+/** The "LLM" findings: each one cites the fact keys whose numbers it uses. */
+function draftFindings(stats: Stats, countryName: string): [finding: string, keys: string[]][] {
+  const money = (value: number): string => formatMoney(value, stats.pay.currency);
+  const { pay, recency } = stats;
+  const [first, second] = stats.top_employers;
+  const skills = stats.skills.slice(0, 3);
+  const drafts: [string, string[]][] = [
+    [
+      `${plural(stats.postings_relevant, "relevant posting")} were analysed; ${formatPercent(recency.share_7d)} ` +
+        `of dated postings appeared in the last 7 days (${recency.le_7d} postings).`,
+      ["postings_relevant", "recency.share_7d"],
+    ],
+  ];
+  // Only worth saying when an employer posts more than once.
+  if (first && second && first.count >= 2) {
+    drafts.push([
+      `${first.name} (${plural(first.count, "posting")}) and ${second.name} (${second.count}) post the most, out of ` +
+        `${stats.distinct_employers} employers hiring.`,
+      ["top_employers.0.count", "top_employers.1.count", "distinct_employers"],
+    ]);
+  }
+  if (pay.median !== null && pay.p25 !== null && pay.p75 !== null) {
+    drafts.push([
+      `Disclosed pay centres on ${money(pay.median)} a year, with the middle half between ${money(pay.p25)} ` +
+        `and ${money(pay.p75)}${pay.note ? ` (${pay.note})` : ""}.`,
+      ["pay.median", "pay.p25"],
+    ]);
+  }
+  if (skills.length >= 3) {
+    drafts.push([
+      `${skills[0].skill} is asked for in ${skills[0].count} postings (${formatPercent(skills[0].share)}), ` +
+        `followed by ${skills[1].skill} (${skills[1].count}) and ${skills[2].skill} (${skills[2].count}).`,
+      ["skills.0.count", "skills.1.count", "skills.2.count"],
+    ]);
+  }
+  drafts.push(
+    stats.excluded_overseas
+      ? [
+          `${stats.excluded_overseas} postings were for jobs outside ${countryName} and were excluded.`,
+          ["excluded_overseas"],
+        ]
+      : [
+          `${formatPercent(pay.disclosure_share)} of postings disclose pay (${pay.disclosed_count} postings); ` +
+            `${pay.predicted_only_count} more show only Adzuna estimates, which are not used.`,
+          ["pay.disclosure_share"],
+        ],
+  );
+  return drafts;
+}
+
+export function buildBrief(context: MarketContext, stats: Stats, runNotes: BriefRunNotes, countryName: string): MarketBrief {
+  const money = (value: number): string => formatMoney(value, stats.pay.currency);
+  const { pay, recency } = stats;
+  const facts = factLevels(stats);
+  const insights = draftFindings(stats, countryName)
+    .map(([finding, keys]) => groundInsight(finding, keys, stats, facts))
+    .filter((insight): insight is Insight => insight !== null)
+    .slice(0, 5);
+  const seniority = seniorityInsight(stats);
+  if (seniority) insights.push(seniority);
+
+  const skills = stats.skills.slice(0, 3);
   const payClause =
     pay.median !== null
       ? `Where pay is disclosed (${plural(pay.used_count, "usable salary", "usable salaries")}), the median is ${money(pay.median)} a year.`
       : "Too few postings disclose pay to give a range.";
-  const demandClause = countryFallback
-    ? `Postings for ${context.role} in ${context.location} are scarce: even after broadening, only ${stats.postings_relevant} were found, using country-wide postings as a proxy.`
-    : `${context.role} hiring in ${context.location} is active, with ${stats.postings_relevant} relevant postings and ${stats.recency.le_7d} in the past week.`;
+  const demandClause =
+    stats.outlook.limited_data && runNotes.fetch_attempts > 1
+      ? `Postings for ${context.role} in ${context.location} are scarce: even after broadening, only ${stats.postings_relevant} relevant postings were found.`
+      : `${context.role} hiring in ${context.location} is active, with ${stats.postings_relevant} relevant postings and ${recency.le_7d} in the past week.`;
+  const rec = stats.recommendation;
 
   return {
     role: context.role,
     location: context.location,
-    summary: `${demandClause} ${payClause}${topSkills.length > 0 ? ` Employers most often ask for ${topSkills.map((skill) => skill.skill).join(", ")}.` : ""}`,
+    summary: `${demandClause} ${payClause}${skills.length > 0 ? ` Employers most often ask for ${skills.map((skill) => skill.skill).join(", ")}.` : ""}`,
     insights,
     recommendations: {
-      job_title: mostCommonTitle(generated, context.role),
-      salary_band: payRange ? `${payRange} a year (P25–P75 of disclosed pay)` : "Not enough disclosed pay to suggest a band",
-      lead_skills: skills.slice(0, 4).map((item) => item.skill),
+      job_title: rec?.job_title ?? context.role,
+      salary_band: rec?.salary_band ?? NO_BAND,
+      lead_skills: rec?.lead_skills ?? [],
     },
     hiring_outlook: {
+      // Copied from the stats in code; with limited data the reason is the basis, word for word.
       rating: stats.outlook.rating,
       reason: stats.outlook.limited_data
         ? stats.outlook.basis
-        : `${stats.postings_relevant} postings from ${stats.distinct_employers} employers, ${formatPercent(stats.recency.share_7d)} of them posted in the last week.`,
+        : `${stats.postings_relevant} postings from ${stats.distinct_employers} employers, ` +
+          `${formatPercent(recency.share_7d)} of them posted in the last week.`,
     },
     run_notes: runNotes,
   };

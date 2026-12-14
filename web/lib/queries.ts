@@ -4,6 +4,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { getClient } from "@/lib/api/client";
+import { downloadFile } from "@/lib/brief-export";
 import type { RunDetail, RunRecord, StartRunRequest } from "@/lib/api/types";
 
 export const queryKeys = {
@@ -42,5 +43,28 @@ export function useResumeRun(runId: string) {
   return useMutation({
     mutationFn: (answers: string[]) => getClient().resumeRun(runId, { answers }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.runs }),
+  });
+}
+
+/** Which brief file to download. */
+export type BriefFormat = "json" | "md";
+
+/**
+ * GET /runs/{id}/brief.json or /brief.md, then saves the file. Errors (409 brief_not_ready,
+ * network) stay on the mutation for the buttons to show.
+ */
+export function useDownloadBrief(runId: string, fileStem: string) {
+  return useMutation({
+    mutationFn: async (format: BriefFormat) => {
+      const client = getClient();
+      if (format === "json") {
+        const document = await client.getBriefJson(runId);
+        downloadFile(`${fileStem}.json`, JSON.stringify(document, null, 2), "application/json");
+        return;
+      }
+      const markdown = await client.getBriefMarkdown(runId);
+      if (!markdown.trim()) throw new Error("The server sent an empty Markdown brief.");
+      downloadFile(`${fileStem}.md`, markdown, "text/markdown");
+    },
   });
 }
