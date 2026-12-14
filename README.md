@@ -2,14 +2,19 @@
 
 [![CI](https://github.com/TejasMore09/talent-scout-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/TejasMore09/talent-scout-agent/actions/workflows/ci.yml)
 
+**Live:** web app <https://talent-scout-agent-rose.vercel.app> · API <https://talent-scout-api-e9qd.onrender.com>
+([health](https://talent-scout-api-e9qd.onrender.com/health), [OpenAPI docs](https://talent-scout-api-e9qd.onrender.com/docs)).
+The API is on Render's free tier and sleeps after 15 idle minutes; the first request then takes up to ~50 s,
+and the web app shows "Waking up the server" while it starts.
+
 A human-in-the-loop LangGraph agent that turns a hiring request ("Data Analyst, Bangalore") into an
 evidence-backed talent market brief. It asks a clarifying question only when the request is ambiguous,
 searches real job postings on Adzuna through a tool-calling loop, analyses them in parallel batches, and
 writes a structured brief. **The LLM writes words; code computes every number**, and a validator checks
 every number in the prose against the computed stats.
 
-> Status: agent core, CLI, eval set, FastAPI service and Postgres persistence are done. The Next.js app
-> (currently in mock mode under `web/`) is connected to the API in the next phase. The full write-up follows.
+> Status: agent core, CLI, eval set, FastAPI service, Postgres persistence and the Next.js app are done,
+> deployed (Render + Vercel + Neon) and checked by CI. The full write-up follows.
 
 ## How it works
 

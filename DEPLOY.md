@@ -77,4 +77,7 @@ by one (live SSE, not all at the end), then the brief, Evidence links and both d
   a shared runner (see `docs/DECISIONS.md`).
 - New commits on `main` redeploy the API automatically once CI passes (`autoDeployTrigger: checksPass`);
   Vercel redeploys on every push.
+- Render's edge (Cloudflare) drops the `X-Accel-Buffering: no` header the API sends, but it does not buffer
+  `text/event-stream`: events reach the browser as they happen (checked on 14 Dec 2026, events spread over a
+  ~29 s run). `Cache-Control: no-cache` passes through.
 - Logs: Render → service → **Logs**. Every line carries `run_id=…`. Keys and the database URL are never logged.
