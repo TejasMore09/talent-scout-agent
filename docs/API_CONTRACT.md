@@ -124,7 +124,7 @@ Response `200`:
 ```json
 {
   "run": { "...": "RunRecord" },
-  "summary": { "...": "the same object as the done event's summary: role, location, plan, postings, fetch_attempts, country_fallback, clarify_rounds, assumptions, errors" },
+  "summary": { "...": "the same object as the done event's summary: role, location, searched_location, plan, postings, fetch_attempts, country_fallback, clarify_rounds, assumptions, errors" },
   "request": { "raw_text": "Engineer, Texas", "role": "Engineer", "location": "Texas", "seniority": null,
                "work_mode": null, "currency": null, "country": null },
   "plan": { "title_variants": ["Software Engineer", "Software Developer"], "location": "Austin, TX",
@@ -145,7 +145,7 @@ Response `200`:
   "timings": [ { "node": "understand_request", "ms": 3410 }, { "node": "tools", "ms": 2168 } ]
 }
 ```
-`summary` is the `done` event's summary, so the run page can read `summary.country_fallback` directly. `postings` holds only the postings kept after dedupe and the title filter. `posting_analysis` has one entry per kept posting (the LLM's reading; `source: "code"` where the LLM gave no answer). `relevant_ids` are the postings every stat is computed on: relevant AND not overseas (`null` until the batches have run). `errors` merges fetch errors and step errors. Errors: `404 run_not_found`.
+The API returns this flat: `service.RunDetail` is `{run, summary, state}` and the route spreads `state` into the top level. `summary` is the `done` event's summary, so the run page can read `summary.country_fallback` directly; `summary.searched_location` is the place first searched with no proxy label (`brief.location` adds " (<Country>-wide postings used as a proxy)" after the country fallback). Errors from `/brief.md` and `/brief.json` use the same `{error: {code, message}}` JSON shape as every other route. `postings` holds only the postings kept after dedupe and the title filter. `posting_analysis` has one entry per kept posting (the LLM's reading; `source: "code"` where the LLM gave no answer). `relevant_ids` are the postings every stat is computed on: relevant AND not overseas (`null` until the batches have run). `errors` merges fetch errors and step errors. Errors: `404 run_not_found`.
 
 ```ts
 interface PostingAnalysis {

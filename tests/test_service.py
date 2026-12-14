@@ -368,5 +368,6 @@ def test_run_detail_carries_the_summary(monkeypatch: pytest.MonkeyPatch) -> None
         detail = await service.get_run(record.run_id)
         assert detail.summary["country_fallback"] is False
         assert detail.summary["fetch_attempts"] == 1 and detail.summary["postings"] == 50
+        assert detail.summary["searched_location"] == detail.state["fetch_log"][0]["location"]
 
     asyncio.run(scenario())

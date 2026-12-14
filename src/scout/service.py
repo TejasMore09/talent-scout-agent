@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from pydantic_core import to_jsonable_python
 
 from scout.config import get_settings
+from scout.nodes.brief import searched_location
 from scout.nodes.render import brief_document
 from scout.state import initial_state
 
@@ -267,6 +268,7 @@ def run_summary(values: dict[str, Any]) -> dict[str, Any]:
         {
             "role": request.role if request else None,
             "location": request.location if request else None,
+            "searched_location": searched_location(values),   # first place searched, no proxy label
             "plan": plan,
             "postings": len(values.get("postings", [])),   # kept postings (deduped, title-filtered)
             "fetch_attempts": values.get("fetch_attempt", 0),

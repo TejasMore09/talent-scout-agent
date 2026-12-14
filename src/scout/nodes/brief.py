@@ -14,6 +14,7 @@ If the LLM gives no brief, code writes a plain template brief from the facts.
 import asyncio
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -275,15 +276,21 @@ def problems(log: list[str]) -> list[str]:
     return [line for line in log if "regenerated" not in line]
 
 
+def searched_location(values: Mapping[str, Any]) -> str | None:
+    """The place first searched (broadening later widens the plan's location), without any proxy label."""
+    plan, request, fetch_log = values.get("plan"), values.get("request"), values.get("fetch_log") or []
+    first = fetch_log[0].get("location") if fetch_log else None
+    return first or (plan.location if plan else None) or (request.location if request else None) or None
+
+
 def place(state: AgentState) -> tuple[str, str, str]:
-    """(role, location, country name) for the brief. The location is the one first searched (broadening
-    widens the plan's location), labelled when country-wide postings stand in for it."""
-    plan, request = state["plan"], state["request"]
+    """(role, location, country name) for the brief. The location is the one first searched, labelled
+    when country-wide postings stand in for it."""
+    plan = state["plan"]
     role = requested_role(state)
     code = plan.country_code if plan else ""
     country = COUNTRY_NAMES.get(code, code.upper())
-    first = state["fetch_log"][0].get("location") if state["fetch_log"] else None
-    location = first or (plan.location if plan else request.location) or country
+    location = searched_location(state) or country
     if state["country_fallback"]:
         location = f"{location} ({country}-wide postings used as a proxy)"
     return role, location, country
