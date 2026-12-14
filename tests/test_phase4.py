@@ -222,7 +222,8 @@ def test_seniority_share_and_code_written_insight() -> None:
     assert stats.evidence["seniority.share_requested"] == ["0", "1", "2"]
     insight = seniority_insight(stats)
     assert insight is not None
-    assert insight.finding == "Only 12% of relevant postings (3 of 25) target junior-level candidates ('fresher' requested)"
+    assert insight.finding == ("Only 12% of relevant postings (3 of 25) target junior-level candidates "
+                               "('fresher' requested)")
     assert insight.evidence_keys == ["seniority.share_requested"] and insight.postings_behind == 3
     assert stats_for(postings, analysis).seniority is None          # no seniority asked, no stat
 
@@ -314,7 +315,8 @@ def test_tolerance_edges() -> None:
     assert unsupported_numbers("about 1,500,000", allowed) == ["1,500,000"]
 
 
-def draft(summary: str, findings: list[tuple[str, list[str]]], reason: str = "Competitive on 4/7 points") -> MarketBrief:
+def draft(summary: str, findings: list[tuple[str, list[str]]],
+          reason: str = "Competitive on 4/7 points") -> MarketBrief:
     return MarketBrief(
         summary=summary, insights=[Insight(finding=f, evidence_keys=k) for f, k in findings],
         recommendations=Recommendations(job_title="x", salary_band="x", lead_skills=[]),

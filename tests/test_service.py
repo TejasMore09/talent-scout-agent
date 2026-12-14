@@ -236,7 +236,8 @@ def test_niche_request_broadens_twice_in_order(monkeypatch: pytest.MonkeyPatch) 
         assert "added titles 'Welder', 'Diver Welder'" in broadened[0]
         assert "location 'Shimla' → 'Himachal Pradesh'" in broadened[1]
         assert "date range 30 → 90 days" in broadened[2]
-        proxy = "Only 12 postings in Shimla or Himachal Pradesh; brief uses India-wide postings as a proxy for this market"
+        proxy = ("Only 12 postings in Shimla or Himachal Pradesh; "
+                 "brief uses India-wide postings as a proxy for this market")
         assert proxy in state["run_notes"]
         assert any("no broadening left" in n for n in state["run_notes"])   # 18 kept even country-wide
         assert any("fewer than 20" in a for a in state["assumptions"])
@@ -266,7 +267,8 @@ def test_country_fallback_fills_a_thin_local_market(monkeypatch: pytest.MonkeyPa
         assert events[-1].data["summary"]["country_fallback"] is True
         assert state["fetch_attempt"] == 3                                  # retry 2 included the country search
         assert len(state["postings"]) == 6 + 3 * 25                         # 6 local + 75 country-wide
-        proxy = "Only 6 postings in Shimla or Himachal Pradesh; brief uses India-wide postings as a proxy for this market"
+        proxy = ("Only 6 postings in Shimla or Himachal Pradesh; "
+                 "brief uses India-wide postings as a proxy for this market")
         assert proxy in state["run_notes"]
         assert f"{proxy}. Every insight's confidence is capped at Low." in state["assumptions"]
         assert not any("fewer than 20" in a for a in state["assumptions"])

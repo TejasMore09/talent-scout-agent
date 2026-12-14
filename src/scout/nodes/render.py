@@ -31,7 +31,8 @@ def key_numbers(stats: MarketStats) -> list[str]:
                                      f"{pay.predicted_only_count} Adzuna estimates not used"), stats.confidence.pay),
     ]
     if stats.excluded_overseas or stats.excluded_not_relevant:
-        rows.append(("Excluded", f"{stats.excluded_overseas} overseas, {stats.excluded_not_relevant} not relevant", "-"))
+        excluded = f"{stats.excluded_overseas} overseas, {stats.excluded_not_relevant} not relevant"
+        rows.append(("Excluded", excluded, "-"))
     return ["| Metric | Value | Confidence |", "|---|---|---|", *(f"| {a} | {b} | {c} |" for a, b, c in rows)]
 
 

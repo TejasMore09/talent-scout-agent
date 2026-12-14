@@ -338,7 +338,7 @@ class AgentState(TypedDict):
     postings: list[Posting]                                 # KEPT postings: deduped + passed the title filter
     fetch_attempt: int                                      # 1 = first fetch; up to 1 + 2 broadens
     fetch_log: Annotated[list[dict[str, Any]], operator.add]  # one entry per fetch attempt (counts, query, errors)
-    country_fallback: bool                                  # True = country-wide postings stand in for the local market;
+    country_fallback: bool                                  # True = country-wide postings stand in for local ones;
                                                             #   every insight's confidence is capped at Low (Phase 4)
     fetch_errors: Annotated[list[str], operator.add]        # Adzuna failures (rate limit, timeout...)
     errors: Annotated[list[str], operator.add]              # LLM/node failures, prefixed by node
@@ -386,7 +386,8 @@ CHECKPOINT_TYPES: list[tuple[str, str]] = [
     for name in (
         "HiringRequest", "ClarityCheck", "SearchPlan", "BroadenTitles", "WiderLocation", "Posting",
         "RecencyStats", "EmployerCount", "SalaryBucket", "FxConversion", "PayStats", "ConfidenceLevels",
-        "OutlookAssessment", "MarketStats", "PostingPay", "PostingAnalysis", "BatchAnalysis", "BatchResult", "SkillCount",
+        "OutlookAssessment", "MarketStats", "PostingPay", "PostingAnalysis", "BatchAnalysis", "BatchResult",
+        "SkillCount",
         "SeniorityStats", "RecommendationStats",
         "Insight", "Recommendations", "Outlook", "RunNotes", "MarketBrief", "SentenceFix",
     )

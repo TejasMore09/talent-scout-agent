@@ -169,7 +169,8 @@ def test_recency_buckets_and_boundaries() -> None:
 
 
 def test_top_five_employers_ranked_with_ids() -> None:
-    postings = [posting(f"{c}{i}", company=c) for c, n in zip("ABCDEFG", (5, 4, 4, 3, 2, 1, 1)) for i in range(n)]
+    counts = zip("ABCDEFG", (5, 4, 4, 3, 2, 1, 1), strict=True)
+    postings = [posting(f"{c}{i}", company=c) for c, n in counts for i in range(n)]
     postings.append(posting("anon", company=None))
     stats = stats_for(postings)
     assert [(e.name, e.count) for e in stats.top_employers] == [("A", 5), ("B", 4), ("C", 4), ("D", 3), ("E", 2)]

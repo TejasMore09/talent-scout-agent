@@ -40,7 +40,8 @@ def stats_notes(stats: MarketStats) -> list[str]:
             line += f"; {pay.note}"
         lines.append(line)
     if pay.excluded_implausible:
-        lines.append(f"Pay: {pay.excluded_implausible} disclosed salaries excluded (ambiguous range or implausible amount)")
+        lines.append(f"Pay: {pay.excluded_implausible} disclosed salaries excluded "
+                     "(ambiguous range or implausible amount)")
     if stats.skills:
         top = ", ".join(f"{s.skill} ({s.count})" for s in stats.skills[:5])
         lines.append(f"Skills: {top}; read from {stats.postings_with_skills} postings; confidence {conf.skills}")

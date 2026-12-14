@@ -311,7 +311,8 @@ _PERIOD_TEXT: list[tuple[Period, re.Pattern[str]]] = [
     ("hourly", re.compile(r"\b(per|an|a)\s+hour\b|/\s*(hr|hour)\b|\bhourly\b|\bp/h\b")),
     ("daily", re.compile(r"\b(per|a)\s+day\b|/\s*day\b|\bdaily\s+rate\b|\bday\s+rate\b|\bp/d\b")),
     ("monthly", re.compile(r"\b(per|a)\s+month\b|/\s*(month|mo|mth)\b|\bmonthly\b|\bper\s+mensem\b")),
-    ("annual", re.compile(r"\b(per|a)\s+(year|annum)\b|/\s*(yr|year|annum)\b|\bannual(ly)?\b|\bp\.a\.|\blpa\b|\blakhs?\b")),
+    ("annual", re.compile(r"\b(per|a)\s+(year|annum)\b|/\s*(yr|year|annum)\b|\bannual(ly)?\b"
+                          r"|\bp\.a\.|\blpa\b|\blakhs?\b")),
 ]
 
 
