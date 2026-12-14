@@ -1,5 +1,7 @@
 # Talent Market Scout Agent
 
+[![CI](https://github.com/TejasMore09/talent-scout-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/TejasMore09/talent-scout-agent/actions/workflows/ci.yml)
+
 A human-in-the-loop LangGraph agent that turns a hiring request ("Data Analyst, Bangalore") into an
 evidence-backed talent market brief. It asks a clarifying question only when the request is ambiguous,
 searches real job postings on Adzuna through a tool-calling loop, analyses them in parallel batches, and
@@ -157,5 +159,6 @@ Everything comes from environment variables (`.env`); see [`.env.example`](.env.
 
 ## Docs
 
+- [`DEPLOY.md`](DEPLOY.md): Render (API, `render.yaml`) and Vercel (web) deploy checklist
 - [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md): run states, events, the stats and brief shapes
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): every design decision, with the reason
