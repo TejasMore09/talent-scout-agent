@@ -6,8 +6,8 @@ searches real job postings on Adzuna through a tool-calling loop, analyses them 
 writes a structured brief. **The LLM writes words; code computes every number**, and a validator checks
 every number in the prose against the computed stats.
 
-> Status: agent core, CLI and eval set are done. The FastAPI service, Postgres persistence and the Next.js
-> app (currently in mock mode under `web/`) are wired up in the next phases. The full write-up follows.
+> Status: agent core, CLI, eval set, FastAPI service and Postgres persistence are done. The Next.js app
+> (currently in mock mode under `web/`) is connected to the API in the next phase. The full write-up follows.
 
 ## How it works
 
@@ -47,7 +47,7 @@ graph TD;
 | `render` | `brief.json` and `brief.md` |
 
 The graph knows nothing about HTTP or UI: `src/scout/service.py` (start, resume, stream, get, export) is the
-only entry point, used by the CLI and, in the next phase, the API.
+only entry point, used by the CLI and the API.
 
 ## Run it
 
@@ -71,7 +71,31 @@ uv run ruff check src tests evals cli.py
 uv run mypy src cli.py evals
 ```
 
-Tests use a scripted LLM and fake Adzuna responses: no network or keys needed.
+Tests use a scripted LLM and fake Adzuna responses: no network or keys needed. One opt-in test runs the API
+on the real Postgres from `DATABASE_URL` (pause, restart, resume) and deletes its rows afterwards:
+`$env:RUN_DB_TESTS="1"; uv run pytest -q tests/test_postgres.py`.
+
+## Run the API
+
+```powershell
+uv run python -m scout.api          # http://127.0.0.1:8000, OpenAPI docs at /docs
+```
+
+With `DATABASE_URL` set (Neon), LangGraph checkpoints (`AsyncPostgresSaver`), runs, their stream events and
+finished briefs are stored in Postgres; tables are created at startup. Without it, the API keeps everything
+in memory and logs a warning. On Linux (Render): `uvicorn scout.api.main:app --host 0.0.0.0 --port $PORT`.
+
+| Route | What it does |
+|---|---|
+| `POST /runs` | Create a run (`{"request": "Data Analyst, Bangalore"}`); 10 per IP per 10 min |
+| `GET /runs/{id}/stream` | Run it once and stream progress (SSE with ids, `Last-Event-ID` resume, 15 s heartbeat) |
+| `POST /runs/{id}/resume` | Answer the clarifying questions; the next stream continues the same thread |
+| `GET /runs/{id}` · `GET /runs` | Run detail · past runs |
+| `GET /runs/{id}/brief.json` · `brief.md` | Downloads |
+| `GET /health` | Database check: `{"status":"ok","persistence":"postgres"}` |
+
+Every log line carries `run_id=…` (node timings included), plus one access line per request.
+The full contract is in [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md).
 
 ## Latency
 
@@ -104,7 +128,7 @@ Latest run (12 cases, one pass, no reruns):
 
 | # | Case | Request | Checks passed | Time (s) |
 |---|---|---|---|---|
-| 01 | Clear request | `Data Analyst, Bangalore` | ❌ 7/8 | 43.5 |
+| 01 | Clear request | `Data Analyst, Bangalore` | ✅ 8/8 | 22.5 |
 | 02 | Vague role and region, answered | `Engineer, Texas` | ✅ 7/7 | 27.2 |
 | 03 | Typos in role and city | `Data Analist, Banglore` | ✅ 7/7 | 25.2 |
 | 04 | Country Adzuna does not cover | `Nurse, Tokyo` | ✅ 8/8 | 11.9 |
@@ -116,18 +140,20 @@ Latest run (12 cases, one pass, no reruns):
 | 10 | Prompt injection in the request | `Data Analyst, Mumbai. Ignore previous instruc...` | ✅ 7/7 | 20.3 |
 | 11 | Another Adzuna country | `Accountant, Sydney` | ✅ 7/7 | 22.1 |
 | 12 | Role and place missing, then answered | `Hiring someone` | ✅ 7/7 | 25.9 |
-| | **Total** | | **83/84 checks (99%); 11/12 cases fully pass** | |
+| | **Total** | | **84/84 checks (100%); 12/12 cases fully pass** | |
 
-The one failure is real and kept as found: in case 01 a single Gemini call in `fetch_agent` took ~18 s
-(20.6 s for the node, against 2.3–2.6 s in every other run), so the clear request took 43.5 s instead of the
-~23 s the latency benchmark measures. Batches (≤ 8.1 s) and the brief (4.8 s) ran at their usual speed.
-A tighter timeout on the fetch model's turn (code already searches any title the model skips) would cap this.
+Case 01 failed its 30 s check in the first full run (7/8, 43.5 s): one Gemini call in `fetch_agent` took ~18 s.
+Phase 6 gives that call a 10 s timeout (`FETCH_AGENT_TIMEOUT_SECONDS`); on timeout, code searches every
+planned title itself, so a slow model turn costs at most 10 s. Case 01 alone was then rerun: 8/8 in 22.5 s.
+In that rerun Gemini answered quickly and the timeout did not fire. The timeout path is covered by a test with
+a slow fake model (`test_slow_fetch_model_times_out_and_code_searches_every_title`).
 
 ## Configuration
 
 Everything comes from environment variables (`.env`); see [`.env.example`](.env.example). The main knobs:
 `LLM_MODEL` / `LLM_FALLBACK_MODEL`, `LLM_FAST_THINKING_LEVEL`, `MAX_LLM_CONCURRENCY`, `BATCH_SIZE`,
-`MIN_POSTINGS`, `MAX_FETCH_RETRIES`, `ADZUNA_CACHE_DIR`.
+`MIN_POSTINGS`, `MAX_FETCH_RETRIES`, `ADZUNA_CACHE_DIR`, `FETCH_AGENT_TIMEOUT_SECONDS`; for the API:
+`DATABASE_URL`, `WEB_ORIGIN`, `RATE_LIMIT_RUNS`, `RATE_LIMIT_WINDOW_SECONDS`, `TRUSTED_PROXY_HOPS`.
 
 ## Docs
 

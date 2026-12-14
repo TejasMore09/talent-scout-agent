@@ -5,7 +5,9 @@ Python models backing it: `src/scout/service.py` (`RunRecord`, `RunEvent`, `RunD
 
 - Base URL: `NEXT_PUBLIC_API_URL` (local: `http://localhost:8000`)
 - Content type: `application/json` (SSE stream: `text/event-stream`)
-- CORS: only `WEB_ORIGIN` is allowed (local: `http://localhost:3000`)
+- CORS: only `WEB_ORIGIN` is allowed (local: `http://localhost:3000`); methods GET and POST; headers `Content-Type` and `Last-Event-ID`
+- Limits (Phase 6): request bodies ≤ 16 KB (`413 payload_too_large`); `request` ≤ 500 characters; at most 3 answers, each cut to 300 characters; 10 new runs per client IP per 10 minutes (`429 rate_limited`, see Errors)
+- Persistence: with `DATABASE_URL`, runs, their events, briefs and LangGraph checkpoints live in Postgres and survive a restart (a paused run can be resumed after one). Without it, everything is in memory.
 - Times: ISO 8601 UTC strings, e.g. `"2026-12-14T09:30:12.481Z"`
 - IDs: `run_id` is a UUID. It is also the LangGraph `thread_id`, so a paused run resumes on the same thread.
 
@@ -49,7 +51,9 @@ Response `201`: a `RunRecord`
   "updated_at": "2026-12-14T09:30:12.481Z"
 }
 ```
-Errors: `422 invalid_run_state` if the request is empty, `422 validation_error` for a bad body.
+Errors: `422 invalid_run_state` if the request is empty, `422 validation_error` for a bad body (e.g. `request` over 500 characters, `country` not two letters), `413 payload_too_large`, `429 rate_limited`.
+
+The response never includes the client key (a hash of the caller's IP used for the rate limit) or pending answers.
 
 ### `GET /runs/{run_id}/stream`: run and stream progress (SSE)
 This executes the graph until it finishes or pauses. Each SSE message carries one `RunEvent`:
@@ -59,6 +63,23 @@ data: {"type":"progress","run_id":"…","data":{"node":"plan_search","label":"Se
 
 ```
 The stream closes after an `interrupt`, a `done` or an `error` event.
+
+Stream rules (Phase 6):
+- **One runner per run.** Opening the stream starts the run only if it is `pending` (or `running` with nothing executing it, e.g. after a server restart: it continues from the last checkpoint). Any other connection, such as a second tab or React dev mode's double effect, attaches to the live run or replays stored events. The graph never runs twice for one run. Closing the stream does not stop the run; its events keep being stored.
+- **Event ids.** Every event has `id:` = its sequence number in the run (1, 2, 3, …), continuing across pauses: the events after a resume start at the next number.
+- **Reconnect.** EventSource sends `Last-Event-ID` on reconnect and gets only the events after that id. The `?last_event_id=N` query does the same for manual use. Without either, a new connection gets the current execution's events from its start: a reloaded page during or after the resumed part does not see the already-answered `interrupt` again.
+- **Heartbeat.** A comment line `: ping` every 15 s keeps proxies from closing a quiet stream. The first event carries `retry: 3000`.
+- **Nothing left: `204`.** If every event has already been sent (e.g. `Last-Event-ID` is the final event's id), the response is `204 No Content`, which makes EventSource stop reconnecting. Unknown run: `404 run_not_found`.
+
+```
+id: 8
+event: progress
+data: {"type":"progress","run_id":"…","data":{"ms":5898,"node":"analyse_batch","label":"Batch analysed","detail":"Batch 1/4: 21 postings → 21 relevant, 0 overseas (5.9 s)"},"ts":"…"}
+retry: 3000
+
+: ping
+
+```
 
 | `type` | `data` | When |
 |---|---|---|
@@ -116,8 +137,8 @@ Request: one answer per question, in order. An empty string means "no answer"; t
 ```json
 { "answers": ["Software engineer", "Austin"] }
 ```
-Response `200`: a `RunRecord` with `status: "pending"`. Then open `GET /runs/{run_id}/stream` again; it is the same run on the same thread.
-Errors: `404 run_not_found`; `409 invalid_run_state` if the run is not `awaiting_input`.
+Response `200`: a `RunRecord` with `status: "pending"`. Then open `GET /runs/{run_id}/stream` again; it is the same run on the same thread, fed `Command(resume=answers)`. This works after a server restart too: the checkpoint and the run record are in Postgres.
+Errors: `404 run_not_found`; `409 invalid_run_state` if the run is not `awaiting_input`; `422 validation_error` for more than 3 answers.
 
 ### `GET /runs/{run_id}`: run detail
 Response `200`:
@@ -182,7 +203,9 @@ Country fallback: if retry 2 (wider location + 90 days) still keeps fewer than `
 Response `200`: `{ "runs": RunRecord[] }`, newest first.
 
 ### `GET /health`
-Response `200`: `{ "status": "ok" }`
+Checks the database with `SELECT 1`.
+Response `200`: `{ "status": "ok", "persistence": "postgres" }` (`"memory"` when `DATABASE_URL` is unset).
+Response `503`: `{ "error": { "code": "database_unavailable", "message": "The database is not reachable." } }`
 
 ## Shared types (TypeScript view)
 
@@ -316,8 +339,9 @@ Every number in `MarketBrief` and `Stats` is computed in code from the postings;
 
 Brief rules (Phase 4): the LLM writes only `summary`, each insight's `finding` + `evidence_keys`, and `hiring_outlook.reason`. Code sets everything else. A number validator checks every number in the summary, findings and reason against `Stats`; a failing sentence is regenerated once with the exact facts, else dropped and listed in `run_notes.errors` ("validator: dropped …"). With `outlook.limited_data`, the reason is `outlook.basis` verbatim. Phase 5: insights are one plain finding each, with no "evidence is limited" filler (code strips it; the confidence chip carries that). Pay spread reads "P75 is 1.24x P25". If one employer posts more than 20% of relevant postings, a code-written insight says so: "Elastic posted 12 of 40 relevant postings (30%), so counts lean on one employer" (key `employer_concentration.share`). When the user asked for a seniority, the last insight is code-written: "Only 7% of relevant postings (7 of 97) target junior-level candidates ('fresher' requested)", key `seniority.share_requested`. If the LLM gives no brief, a plain template brief is built from the same facts and an error says so.
 
-### Brief download (service ready; HTTP route in Phase 6)
-`service.export_brief(run_id)` returns `{ document, markdown }`: `document` is brief.json (`{ "brief": MarketBrief, "stats": Stats }`) and `markdown` is brief.md (summary, outlook + basis, insights with confidence and posting counts, recommendations, key numbers, top skills, top employers, an evidence sample of 5 links, run notes). Planned routes: `GET /runs/{run_id}/brief.json` and `GET /runs/{run_id}/brief.md`; `409 brief_not_ready` until the run has a brief.
+### `GET /runs/{run_id}/brief.json` and `GET /runs/{run_id}/brief.md`: downloads
+`brief.json` is `{ "brief": MarketBrief, "stats": Stats }`; `brief.md` (`text/markdown`) has the summary, outlook + basis, insights with confidence and posting counts, recommendations, key numbers, top skills, top employers, an evidence sample of 5 links and run notes. Both are sent with `Content-Disposition: attachment; filename="brief-<run_id>.json|md"` and are saved in Postgres when the run completes, so they survive a restart.
+Errors (JSON error shape): `404 run_not_found`; `409 brief_not_ready` until the run has a brief.
 
 ## Errors
 
@@ -332,7 +356,13 @@ Every non-2xx response has this shape:
 | `invalid_run_state` | 409 (422 for an empty request) | The action isn't allowed in the run's current status |
 | `run_not_found` | 404 | Unknown `run_id` |
 | `brief_not_ready` | 409 | The run has no brief yet (still running, paused or failed) |
+| `payload_too_large` | 413 | The request body is over 16 KB |
+| `rate_limited` | 429 | Over 10 new runs from this IP in 10 minutes. Header `Retry-After: 600` (seconds) |
+| `not_found` | 404 | No such route |
+| `database_unavailable` | 503 | `/health` only: the database does not answer |
 | `internal_error` | 500 | Unexpected server error (logged) |
+
+The rate limit counts `POST /runs` only (reading, streaming, resuming and downloads are not limited). Behind Render's proxy the client IP is the right-most `X-Forwarded-For` entry (`TRUSTED_PROXY_HOPS=1`); entries a client writes further left are ignored.
 
 Inside an SSE stream, failures arrive as an `error` event (`code`: `run_failed` or `invalid_run_state`), never as a broken connection.
 
