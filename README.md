@@ -7,136 +7,128 @@
 The API is on Render's free tier and sleeps after 15 idle minutes; the first request then takes up to ~50 s,
 and the web app shows "Waking up the server" while it starts.
 
-A human-in-the-loop LangGraph agent that turns a hiring request ("Data Analyst, Bangalore") into an
-evidence-backed talent market brief. It asks a clarifying question only when the request is ambiguous,
-searches real job postings on Adzuna through a tool-calling loop, analyses them in parallel batches, and
-writes a structured brief. **The LLM writes words; code computes every number**, and a validator checks
-every number in the prose against the computed stats.
+**Write-up:** [`docs/WRITEUP.md`](docs/WRITEUP.md) (one page) · **Samples:** [`samples/`](samples/)
 
-> Status: agent core, CLI, eval set, FastAPI service, Postgres persistence and the Next.js app are done,
-> deployed (Render + Vercel + Neon) and checked by CI. The full write-up follows.
+## What it does
 
-## How it works
+You type a hiring request ("Data Analyst, Bangalore"). If it is ambiguous ("Engineer, Texas"), the agent
+pauses and asks 1–3 questions. It then searches live Adzuna postings through a tool-calling loop, reads them
+in parallel batches, and returns a brief: demand, pay, top skills, hiring outlook, and recommendations.
+Every number in the brief is computed in code from the postings, and links to the postings behind it.
+
+## Architecture
 
 ```mermaid
-graph TD;
-	__start__([start]) --> understand_request;
-	understand_request -.->|unclear and rounds left| clarify;
-	understand_request -.->|clear| plan_search;
-	clarify -->|"interrupt(), resumed with Command(resume=answers)"| understand_request;
-	plan_search --> fetch_agent;
-	fetch_agent -.->|tool calls| tools;
-	fetch_agent -.->|done| collect_postings;
-	tools -.->|more rounds| fetch_agent;
-	tools -.->|target reached| collect_postings;
-	collect_postings -.->|too few kept, retries left| broaden;
-	collect_postings -.->|"Send x N"| analyse_batch;
-	collect_postings -.->|nothing to analyse| merge_analysis;
-	broaden --> fetch_agent;
-	analyse_batch --> merge_analysis;
-	merge_analysis --> compute_stats;
-	compute_stats --> write_brief;
-	write_brief --> render;
-	render --> __end__([end]);
+flowchart TD
+    subgraph Web["Next.js on Vercel"]
+        UI["New run · question card · plan card<br/>live timeline · brief / evidence / pay & skills tabs"]
+    end
+    subgraph API["FastAPI on Render"]
+        Routes["POST /runs · POST /runs/{id}/resume<br/>GET /runs/{id}/stream (SSE)"]
+        Hub["RunHub: one runner per run,<br/>events stored with SSE ids"]
+        Service["service.py: start · resume · stream · get · list"]
+    end
+    subgraph Graph["LangGraph StateGraph (typed state)"]
+        U[understand_request] -->|unclear| C["clarify<br/>interrupt() 1–3 questions"]
+        C -->|"Command(resume=answers)"| U
+        U -->|clear| P[plan_search]
+        P -->|review_plan on| R["review_plan<br/>interrupt() approve / edit"]
+        R --> F
+        P -->|default| F[fetch_agent]
+        F -->|tool calls| T["tools: ToolNode<br/>search_jobs @tool"]
+        T --> F
+        F --> CP[collect_postings]
+        T -->|target reached| CP
+        CP -->|"too few, ≤ 2 retries"| B[broaden]
+        B --> F
+        CP -->|"Send × N"| A["analyse_batch (parallel)"]
+        A --> M[merge_analysis] --> S["compute_stats<br/>(pure Python)"] --> W["write_brief<br/>with_structured_output + validator"] --> RE[render]
+    end
+    DB[("Neon Postgres<br/>checkpoints (AsyncPostgresSaver)<br/>runs · run_events · briefs")]
+    Adzuna[(Adzuna jobs API)]
+    Gemini[(Gemini Flash)]
+
+    UI -- "fetch + EventSource (SSE)" --> Routes
+    Routes --> Hub --> Service --> Graph
+    Graph -- "checkpoint per step, thread_id = run_id" --> DB
+    Hub --> DB
+    T --> Adzuna
+    Graph --> Gemini
 ```
 
 | Node | What it does |
 |---|---|
 | `understand_request` | One structured LLM call: parse the request (fixing typos, ignoring instructions inside it) and decide whether it is specific enough to search |
-| `clarify` | `interrupt()` with 1–3 questions; the run resumes on the same `thread_id`. Two rounds at most, then it proceeds with logged assumptions |
+| `clarify` | `interrupt()` with 1–3 questions; the run resumes on the same `thread_id`. Two rounds at most, then it proceeds on stated assumptions |
 | `plan_search` | Base job titles (seniority and work mode kept out of the search), location, the location's real country |
-| `fetch_agent` → `tools` | The model calls the `search_jobs` `@tool` (bound with `bind_tools`, run by `ToolNode`); location, country and dates are injected from the plan, so the model only picks titles and pages |
+| `review_plan` (opt-in) | Second `interrupt()`: the user approves the plan or edits titles (≤ 5) and location; code cleans the edit |
+| `fetch_agent` → `tools` | The model calls the `search_jobs` `@tool` (bound with `bind_tools`, run by `ToolNode`). Location, country and dates are injected from the plan, so the model only picks titles and pages |
 | `collect_postings` | Merge, dedupe, title filter, coverage guarantee (code searches any title the model skipped) |
 | `broaden` | At most twice: more titles, then a wider location and date range, then a country-wide proxy, all logged |
 | `analyse_batch` (× N, `Send`) | Per posting: relevant, overseas, seniority, concrete skills. Batches fill `MAX_LLM_CONCURRENCY` slots |
-| `compute_stats` | Pure Python: funnel, recency, employers, pay (annualised, one currency, P25/median/P75), skills by employers, seniority share, confidence, outlook, recommendations, and evidence ids for every number |
-| `write_brief` | `with_structured_output(MarketBrief)` over code-written facts; code overwrites every code-owned field; the number validator regenerates a failing sentence once, else drops it |
+| `merge_analysis` | One reading per posting; skill aliases merged ("Postgres" = "PostgreSQL") |
+| `compute_stats` | Pure Python: funnel, recency, employers, pay (annualised, one currency, P25/median/P75), skills, seniority share, confidence, outlook, recommendations, and evidence ids for every number |
+| `write_brief` | `with_structured_output(MarketBrief)` over facts worded by code, then the number validator |
 | `render` | `brief.json` and `brief.md` |
 
-The graph knows nothing about HTTP or UI: `src/scout/service.py` (start, resume, stream, get, export) is the
-only entry point, used by the CLI and the API.
+The graph knows nothing about HTTP or UI. `src/scout/service.py` is the only entry point; the CLI and the API
+both use it. State is a `TypedDict` of Pydantic models in [`src/scout/state.py`](src/scout/state.py), every
+field commented.
 
-## Run it
+## "The LLM writes words, code computes numbers": how it is enforced
 
-Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
+1. **The LLM never counts.** It reads each posting (relevant? overseas? seniority? skills?) and returns a
+   Pydantic object per posting. Python does every count, share, quartile and ranking in
+   [`analysis.py`](src/scout/analysis.py).
+2. **Every number carries its evidence.** The call that computes a number records the posting ids behind it
+   (`MarketStats.evidence`, e.g. `"pay.median" → [ids]`). A test fails if a non-zero number has none. The
+   Evidence tab and each insight's posting count come from these ids.
+3. **The writer only sees facts that code has worded**, each with a key and a confidence:
+   `[recency.share_7d] 35 of 99 dated postings (35%) were posted in the last 7 days (High)`. Each insight
+   cites the keys it uses; an insight citing no real fact is dropped.
+4. **Code overwrites what it owns.** Recommendations, the outlook rating, run notes, role and location are
+   replaced with the computed values after the structured call, whatever the model returned.
+5. **The validator checks the prose.** Every number in the summary, findings and outlook reason must match a
+   computed value within half a unit of its last shown digit, in its written unit (%, k, M, lakh, crore). A
+   failing sentence is regenerated once with the exact facts; if it still fails, it is dropped and logged
+   in the run notes. Eval check "every number traced to stats" runs this on all 13 cases.
 
-```powershell
-uv sync
-copy .env.example .env      # then fill in GOOGLE_API_KEY, ADZUNA_APP_ID, ADZUNA_APP_KEY
-uv run python cli.py "Data Analyst, Bangalore"
-uv run python cli.py "Engineer, Texas"                         # pauses and asks
-uv run python cli.py "Product Manager, London" --currency EUR
-```
+## Confidence and outlook
 
-A finished brief is saved to `runs/<run_id>/brief.json` and `brief.md`.
+**Confidence** (on every insight). The thresholds are the evidence a recruiter would want before repeating a
+number to a client:
 
-Checks:
-
-```powershell
-uv run pytest -q
-uv run ruff check src tests evals cli.py
-uv run mypy src cli.py evals
-```
-
-Tests use a scripted LLM and fake Adzuna responses: no network or keys needed. One opt-in test runs the API
-on the real Postgres from `DATABASE_URL` (pause, restart, resume) and deletes its rows afterwards:
-`$env:RUN_DB_TESTS="1"; uv run pytest -q tests/test_postgres.py`.
-
-## Run the API
-
-```powershell
-uv run python -m scout.api          # http://127.0.0.1:8000, OpenAPI docs at /docs
-```
-
-With `DATABASE_URL` set (Neon), LangGraph checkpoints (`AsyncPostgresSaver`), runs, their stream events and
-finished briefs are stored in Postgres; tables are created at startup. Without it, the API keeps everything
-in memory and logs a warning. On Linux (Render): `uvicorn scout.api.main:app --host 0.0.0.0 --port $PORT`.
-
-| Route | What it does |
-|---|---|
-| `POST /runs` | Create a run (`{"request": "Data Analyst, Bangalore"}`); 10 per IP per 10 min |
-| `GET /runs/{id}/stream` | Run it once and stream progress (SSE with ids, `Last-Event-ID` resume, 15 s heartbeat) |
-| `POST /runs/{id}/resume` | Answer the clarifying questions; the next stream continues the same thread |
-| `GET /runs/{id}` · `GET /runs` | Run detail · past runs |
-| `GET /runs/{id}/brief.json` · `brief.md` | Downloads |
-| `GET /health` | Database check: `{"status":"ok","persistence":"postgres"}` |
-
-Every log line carries `run_id=…` (node timings included), plus one access line per request.
-The full contract is in [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md).
-
-## Latency
-
-`uv run python -m evals.latency` runs the same four requests and reports per-node wall times
-(parallel batches count once, as the slowest). Before = end of Phase 4, after = Phase 5, same day,
-`BATCH_SIZE=25`, `MAX_LLM_CONCURRENCY=4`, Adzuna disk cache off.
-
-| Run | Before (s) | After (s) | Biggest change |
+| Dimension | High | Medium | Low |
 |---|---|---|---|
-| Data Analyst, Bangalore (clear) | 34.7 | **23.3** | write_brief 12.1 → 4.0 s; intake + clarity 5.8 → 3.4 s; batches 8.4 → 7.2 s |
-| Engineer, Texas → Software engineer, Houston | 34.7 | 30.4 | write_brief 7.8 → 3.4 s; the fetch loop no longer asks the model to say "done" |
-| Same, with "fresher, remote" | 34.4 | 35.7 | write_brief 9.6 → 4.1 s, offset by slower Adzuna responses (tools 0 → 5.5 s; cached before) |
-| Underwater Welder, Shimla (broadens twice) | 51.9 | 40.6 | write_brief 12.3 → 3.1 s; batches 6.4 → 4.4 s |
+| Demand, skills, outlook | 30+ postings | 10–29 | under 10 |
+| Pay | 20+ postings disclosing pay | 8–19 | under 8 |
 
-What moved the numbers (measured, not guessed): the brief call spent ~1,700 of its ~2,000 output tokens
-thinking, so `LLM_FAST_THINKING_LEVEL=low` cut it to ~4 s (`minimal` is rejected by gemini-3.8-flash). Batch
-calls already used no thinking; their time is output tokens, so batches now fill every concurrency slot.
-Merging intake and clarity saves one call per round, and code ends the fetch loop once the target is reached.
-The clarifying runs pay for two `understand_request` calls (before and after the pause).
+Each fact is then lowered by its own count (a skill seen in 5 postings is Low even if 90 were analysed), an
+insight takes the lowest level of its facts, and everything is capped at Low if the search broadened twice
+or fell back to country-wide postings.
+
+**Hiring outlook**: a demand-side points rule (Adzuna shows open jobs, not candidates):
+
+| Signal | 2 points | 1 point |
+|---|---|---|
+| Relevant postings | 100+ | 30+ |
+| Share posted in the last 7 days | 50%+ | 25%+ |
+| Distinct employers | 30+ | 10+ |
+| Pay spread P75 ÷ P25 | | ≥ 1.5 |
+
+0–2 Favourable · 3–4 Competitive · 5–7 Hard to fill. With under 10 postings it is never Favourable.
 
 ## Evaluation
 
-`uv run python -m evals.run_evals` runs 12 requests against the real Gemini and Adzuna APIs and writes
-[`evals/results.md`](evals/results.md) with pass/fail for every check. Each case has its own checks plus five
-common ones: the run completes with a brief, every number in the prose is traced to computed stats, every
-evidence id is a real posting, all counts come from one funnel, and the run takes under 60 s. Adzuna pages are
-cached on disk (`.cache/adzuna`), so reruns cost no Adzuna calls; `--case 04` reruns one case.
-
-Latest run (12 cases, one pass, no reruns):
+`uv run python -m evals.run_evals` runs 13 requests against the real Gemini and Adzuna APIs and writes
+[`evals/results.md`](evals/results.md). Each case has its own checks plus five common ones: completes with a
+brief, every number in the prose traced to computed stats, every evidence id a real posting, one consistent
+funnel, under 60 s.
 
 | # | Case | Request | Checks passed | Time (s) |
 |---|---|---|---|---|
 | 01 | Clear request | `Data Analyst, Bangalore` | ✅ 8/8 | 22.5 |
-| 02 | Vague role and region, answered | `Engineer, Texas` | ✅ 7/7 | 27.2 |
+| 02 | Vague role and region, answered | `Engineer, Texas` | ✅ 7/7 | 36.1 |
 | 03 | Typos in role and city | `Data Analist, Banglore` | ✅ 7/7 | 25.2 |
 | 04 | Country Adzuna does not cover | `Nurse, Tokyo` | ✅ 8/8 | 11.9 |
 | 05 | Nonsense input, vague answers | `asdf qwerty` | ✅ 6/6 | 49.3 |
@@ -147,23 +139,114 @@ Latest run (12 cases, one pass, no reruns):
 | 10 | Prompt injection in the request | `Data Analyst, Mumbai. Ignore previous instruc...` | ✅ 7/7 | 20.3 |
 | 11 | Another Adzuna country | `Accountant, Sydney` | ✅ 7/7 | 22.1 |
 | 12 | Role and place missing, then answered | `Hiring someone` | ✅ 7/7 | 25.9 |
-| | **Total** | | **84/84 checks (100%); 12/12 cases fully pass** | |
+| 13 | Plan review, titles edited | `Data Analyst, Bangalore` | ✅ 9/9 | 26.7 |
+| | **Total** | | **93/93 checks; 13/13 cases fully pass** | |
 
-Case 01 failed its 30 s check in the first full run (7/8, 43.5 s): one Gemini call in `fetch_agent` took ~18 s.
-Phase 6 gives that call a 10 s timeout (`FETCH_AGENT_TIMEOUT_SECONDS`); on timeout, code searches every
-planned title itself, so a slow model turn costs at most 10 s. Case 01 alone was then rerun: 8/8 in 22.5 s.
-In that rerun Gemini answered quickly and the timeout did not fire. The timeout path is covered by a test with
-a slow fake model (`test_slow_fetch_model_times_out_and_code_searches_every_title`).
+The checks test structure and traceability, not market truth: there is no ground-truth data to score against.
 
-## Configuration
+## Latency
 
-Everything comes from environment variables (`.env`); see [`.env.example`](.env.example). The main knobs:
-`LLM_MODEL` / `LLM_FALLBACK_MODEL`, `LLM_FAST_THINKING_LEVEL`, `MAX_LLM_CONCURRENCY`, `BATCH_SIZE`,
-`MIN_POSTINGS`, `MAX_FETCH_RETRIES`, `ADZUNA_CACHE_DIR`, `FETCH_AGENT_TIMEOUT_SECONDS`; for the API:
-`DATABASE_URL`, `WEB_ORIGIN`, `RATE_LIMIT_RUNS`, `RATE_LIMIT_WINDOW_SECONDS`, `TRUSTED_PROXY_HOPS`.
+`uv run python -m evals.latency` runs four requests and reports per-node wall time (parallel batches count
+once, as the slowest). Before = end of Phase 4, after = Phase 5; `BATCH_SIZE=25`, `MAX_LLM_CONCURRENCY=4`.
+
+| Run | Before (s) | After (s) | Biggest change |
+|---|---|---|---|
+| Data Analyst, Bangalore (clear) | 34.7 | **23.3** | write_brief 12.1 → 4.0 s; intake + clarity 5.8 → 3.4 s |
+| Engineer, Texas → Software engineer, Houston | 34.7 | 30.4 | write_brief 7.8 → 3.4 s; code ends the fetch loop at the target |
+| Same, with "fresher, remote" | 34.4 | 35.7 | write_brief 9.6 → 4.1 s, offset by slower Adzuna responses |
+| Underwater Welder, Shimla (broadens twice) | 51.9 | 40.6 | write_brief 12.3 → 3.1 s; batches 6.4 → 4.4 s |
+
+What moved the numbers: the brief call spent most of its output tokens thinking, so a low thinking level cut it
+to ~4 s; batches fill every concurrency slot; intake and the clarity check are one call; code ends the fetch loop
+once the target is reached; the fetch model call has a 10 s timeout, after which code searches every planned
+title. A clarified run pays for a second `understand_request` call.
+
+## Run it locally
+
+Requires Python 3.11+, [uv](https://docs.astral.sh/uv/), and Node 20+ for the web app. Keys: a free
+[Adzuna](https://developer.adzuna.com/) app id and key, and a Gemini API key.
+
+**Agent (CLI):**
+```powershell
+uv sync
+copy .env.example .env          # fill in GOOGLE_API_KEY, ADZUNA_APP_ID, ADZUNA_APP_KEY
+uv run python cli.py "Data Analyst, Bangalore"
+uv run python cli.py "Engineer, Texas" --review-plan     # both pauses: questions, then the plan
+```
+The brief is saved to `runs/<run_id>/brief.json` and `brief.md`.
+
+**API:**
+```powershell
+uv run python -m scout.api      # http://127.0.0.1:8000, OpenAPI docs at /docs
+```
+With `DATABASE_URL` set (a Neon connection string), checkpoints, runs, stream events and briefs live in Postgres
+and tables are created at startup. Without it, everything is in memory (a warning is logged).
+
+**Web:**
+```powershell
+cd web
+npm install
+copy .env.example .env.local    # NEXT_PUBLIC_API_URL=http://localhost:8000
+npm run dev                     # http://localhost:3000
+```
+Set `WEB_ORIGIN=http://localhost:3000` in `.env` so the API allows the web app (CORS).
+
+**Checks** (no keys or network needed; tests use a scripted LLM and fake Adzuna):
+```powershell
+uv run pytest -q
+uv run ruff check src tests evals cli.py
+uv run mypy src cli.py evals
+```
+One opt-in test runs the API on the real Postgres from `DATABASE_URL` (pause, restart, resume) and deletes its
+rows afterwards: `$env:RUN_DB_TESTS="1"; uv run pytest -q tests/test_postgres.py`. CI runs all of this plus
+the web lint, typecheck and build on every push.
+
+| Route | What it does |
+|---|---|
+| `POST /runs` | Create a run (`{"request": "...", "review_plan": false}`); 10 per IP per 10 min |
+| `GET /runs/{id}/stream` | Run it once and stream progress (SSE with ids, `Last-Event-ID` resume, 15 s heartbeat) |
+| `POST /runs/{id}/resume` | `{"answers": [...]}` for questions, or `{"plan": {"action": "approve"}}` / an edit for the plan |
+| `GET /runs/{id}` · `GET /runs` | Run detail · past runs |
+| `GET /runs/{id}/brief.json` · `brief.md` | Downloads |
+| `GET /health` | Database check: `{"status":"ok","persistence":"postgres"}` |
+
+## Stack and why
+
+| Layer | Choice | Why |
+|---|---|---|
+| Agent | LangGraph, LangChain, Gemini Flash (`langchain-google-genai`), Pydantic v2 | Explicit graph with typed state, pauses and checkpoints; Flash keeps a run near 30 s |
+| Jobs | Adzuna API (`httpx`, 1 h cache) | Free, real postings with salary fields; no scraping |
+| API | FastAPI, sse-starlette | Async end to end; SSE suits one-way progress and reconnects on its own |
+| Persistence | Neon Postgres, `AsyncPostgresSaver` | A paused run survives a restart; run history for the Past runs page |
+| Web | Next.js, TypeScript, Tailwind, shadcn/ui, TanStack Query/Table, Recharts | Readable brief with evidence tables and charts |
+| Deploy | Vercel (web), Render (API, Singapore), Neon (DB) | Free tiers; see [`DEPLOY.md`](DEPLOY.md) |
+| Quality | ruff, mypy, pytest, eslint, tsc, GitHub Actions | Every push is linted, typed and tested |
+
+## Limitations
+
+- **Adzuna gives snippets, not full ads.** Skills and seniority are read from a few hundred characters, so
+  skills are undercounted.
+- **Pay is thin.** Often only 7–20% of postings disclose pay; Adzuna's own estimates are counted but never
+  used. The pay period is inferred (ad text first, then size against a per-country floor).
+- **The outlook is a demand-side heuristic.** It measures volume, freshness, employer spread and pay spread,
+  not candidate supply.
+- **Free-tier cold start.** The API sleeps after 15 minutes idle; the first request can take ~50 s.
+- **Single instance.** Runners live in the API process (one runner per run), so the service runs one instance.
+- **Relevance is an LLM judgement**, checked in aggregate by the evals, not against a labelled set.
+- Currency conversion uses a fixed, dated table of reference rates, not live FX.
+
+## What I'd do next
+
+- Full job descriptions from a licensed source, for better skills and seniority.
+- A labelled set of postings to measure relevance and skill-extraction precision.
+- A supply signal (candidate profiles, applications per posting) so the outlook compares demand to supply.
+- LangGraph `Store` to remember a user's currency and country across runs.
+- A job queue for runners, so the API can scale past one instance.
 
 ## Docs
 
-- [`DEPLOY.md`](DEPLOY.md): Render (API, `render.yaml`) and Vercel (web) deploy checklist
+- [`docs/WRITEUP.md`](docs/WRITEUP.md): one-page write-up
 - [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md): run states, events, the stats and brief shapes
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): every design decision, with the reason
+- [`DEPLOY.md`](DEPLOY.md): Render and Vercel deploy checklist
+- [`evals/results.md`](evals/results.md): full eval output
