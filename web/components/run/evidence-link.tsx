@@ -31,9 +31,15 @@ export function EvidenceProvider({
   return <EvidenceContext.Provider value={{ evidence, showEvidence }}>{children}</EvidenceContext.Provider>;
 }
 
+/** The postings behind one or more evidence paths (the union, in first-seen order). */
+export function idsForPaths(evidence: Record<string, string[]>, paths: string | readonly string[]): string[] {
+  const list = typeof paths === "string" ? [paths] : paths;
+  return [...new Set(list.flatMap((path) => evidence[path] ?? []))];
+}
+
 interface EvidenceLinkProps {
-  /** The stats.evidence path, e.g. "pay.median" or "top_employers.0.count". */
-  path: string;
+  /** The stats.evidence path, e.g. "pay.median", or several (an insight's keys): their union. */
+  path: string | readonly string[];
   /** Names the metric in the filter chip and for screen readers, e.g. "median pay". */
   metric: string;
   children: ReactNode;
@@ -43,7 +49,7 @@ interface EvidenceLinkProps {
 /** Renders the number as a button when it has evidence; otherwise as plain text. */
 export function EvidenceLink({ path, metric, children, className }: EvidenceLinkProps) {
   const context = useContext(EvidenceContext);
-  const ids = context?.evidence[path] ?? [];
+  const ids = context ? idsForPaths(context.evidence, path) : [];
   if (!context || ids.length === 0) return <span className={className}>{children}</span>;
 
   return (

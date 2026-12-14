@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import Link from "next/link";
 import { useQueryClient } from "@tanstack/react-query";
 import { BarChart3, FileText, Globe, ListChecks, Network, Table2 } from "lucide-react";
@@ -32,13 +32,7 @@ const TABS = [
 
 type TabValue = (typeof TABS)[number]["value"];
 
-/**
- * Country-wide postings stood in for the local market. RunDetail has no summary, so this is
- * read from the fetch log: a "country" scope attempt means the fallback was used.
- */
-function usedCountryFallback(detail: RunDetail): boolean {
-  return detail.fetch_log.some((attempt) => attempt.scope === "country");
-}
+const EMPTY_PAY = {};
 
 function CountryFallbackBanner() {
   return (
@@ -58,10 +52,11 @@ function CompletedRun({ detail }: { detail: RunDetail }) {
   const [evidenceFilter, setEvidenceFilter] = useState<EvidenceFilter | null>(null);
   const tabsRef = useRef<HTMLDivElement>(null);
 
-  // Salaries are shown as posted, in the local currency (before any conversion).
-  const postedCurrency = detail.stats?.pay.fx?.from_currency ?? detail.stats?.pay.currency ?? detail.run.currency ?? "USD";
+  // Salaries are shown as posted, in the local currency (before any conversion), and annualised
+  // in the stats' currency (after it).
+  const statsCurrency = detail.stats?.pay.currency ?? detail.run.currency ?? "USD";
+  const postedCurrency = detail.stats?.pay.fx?.from_currency ?? statsCurrency;
   const evidence = detail.stats?.evidence;
-  const excludedIds = useMemo(() => new Set(evidence?.["pay.excluded_implausible"] ?? []), [evidence]);
 
   const showEvidence = useCallback((filter: EvidenceFilter) => {
     setEvidenceFilter(filter);
@@ -85,7 +80,9 @@ function CompletedRun({ detail }: { detail: RunDetail }) {
                 <Icon aria-hidden="true" />
                 {label}
                 {value === "evidence" && (
-                  <span className="ml-0.5 text-xs text-muted-foreground tabular-nums">{detail.postings.length}</span>
+                  <span className="ml-0.5 text-xs text-muted-foreground tabular-nums">
+                    {detail.relevant_ids?.length ?? detail.postings.length}
+                  </span>
                 )}
               </TabsTrigger>
             ))}
@@ -97,14 +94,16 @@ function CompletedRun({ detail }: { detail: RunDetail }) {
         <TabsContent value="evidence">
           <EvidenceTab
             postings={detail.postings}
-            currency={postedCurrency}
-            excludedIds={excludedIds}
+            analysis={detail.posting_analysis}
+            byPosting={detail.stats?.pay.by_posting ?? EMPTY_PAY}
+            postedCurrency={postedCurrency}
+            statsCurrency={statsCurrency}
             filter={evidenceFilter}
             onClearFilter={() => setEvidenceFilter(null)}
           />
         </TabsContent>
         <TabsContent value="pay-skills">
-          <PaySkillsTab stats={detail.stats} skills={detail.skills} />
+          <PaySkillsTab stats={detail.stats} />
         </TabsContent>
         <TabsContent value="notes">
           <RunNotesTab detail={detail} />
@@ -153,7 +152,7 @@ export function RunDetailView({ runId }: { runId: string }) {
     <div className="space-y-6">
       <RunHeader detail={detail} />
 
-      {usedCountryFallback(detail) && <CountryFallbackBanner />}
+      {detail.summary.country_fallback && <CountryFallbackBanner />}
 
       {run.status === "completed" && <CompletedRun detail={detail} />}
 

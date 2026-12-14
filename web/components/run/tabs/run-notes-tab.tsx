@@ -1,13 +1,65 @@
 /** Run notes: everything the agent asked, assumed, fetched, got wrong, and how long it took. */
 import type { ReactNode } from "react";
-import { AlertTriangle, Globe, MapPin } from "lucide-react";
+import { AlertTriangle, Globe, MapPin, ShieldCheck } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import type { FetchAttempt, RunDetail } from "@/lib/api/types";
+import type { BatchResult, FetchAttempt, NodeTiming, RunDetail } from "@/lib/api/types";
 import { formatDuration } from "@/lib/format";
-import { nodeLabel } from "@/lib/graph-nodes";
+import { isBatchNode, nodeLabel } from "@/lib/graph-nodes";
+
+/** write_brief's number checker logs "validator: dropped …": expected housekeeping, not a failure. */
+const isValidatorNote = (line: string): boolean => line.startsWith("validator:");
+
+/**
+ * Wall-clock total: analysis batches run in parallel (Send), so together they count as the
+ * slowest one, not their sum.
+ */
+function totalWallMs(timings: readonly NodeTiming[]): number {
+  const batches = timings.filter((timing) => isBatchNode(timing.node));
+  const others = timings.filter((timing) => !isBatchNode(timing.node));
+  return others.reduce((sum, timing) => sum + timing.ms, 0) + Math.max(0, ...batches.map((timing) => timing.ms));
+}
+
+function BatchTable({ batches }: { batches: BatchResult[] }) {
+  return (
+    <Table>
+      <TableHeader>
+        <TableRow>
+          <TableHead>Batch</TableHead>
+          <TableHead className="text-right">Postings</TableHead>
+          <TableHead className="text-right">Relevant</TableHead>
+          <TableHead className="text-right">Overseas</TableHead>
+          <TableHead className="text-right">Not relevant</TableHead>
+          <TableHead className="hidden text-right sm:table-cell">Read by model</TableHead>
+          <TableHead className="text-right">Time</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {batches.map((batch) => {
+          const relevant = batch.postings.filter((item) => item.relevant && !item.overseas).length;
+          const overseas = batch.postings.filter((item) => item.overseas).length;
+          return (
+            <TableRow key={batch.index}>
+              <TableCell>
+                {batch.index} of {batch.count}
+              </TableCell>
+              <TableCell className="text-right tabular-nums">{batch.size}</TableCell>
+              <TableCell className="text-right tabular-nums">{relevant}</TableCell>
+              <TableCell className="text-right tabular-nums">{overseas}</TableCell>
+              <TableCell className="text-right tabular-nums">{batch.size - relevant - overseas}</TableCell>
+              <TableCell className="hidden text-right tabular-nums sm:table-cell">
+                {batch.analysed_by_llm === batch.size ? "All" : `${batch.analysed_by_llm} of ${batch.size}`}
+              </TableCell>
+              <TableCell className="text-right tabular-nums">{formatDuration(batch.ms)}</TableCell>
+            </TableRow>
+          );
+        })}
+      </TableBody>
+    </Table>
+  );
+}
 
 function NoteCard({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
   return (
@@ -113,7 +165,11 @@ function FetchAttemptItem({ attempt }: { attempt: FetchAttempt }) {
 
 export function RunNotesTab({ detail }: { detail: RunDetail }) {
   const { qa_log: qaLog, plan, timings, errors, brief } = detail;
-  const totalMs = timings.reduce((sum, timing) => sum + timing.ms, 0);
+  const totalMs = totalWallMs(timings);
+  const hasBatches = timings.some((timing) => isBatchNode(timing.node));
+  const problems = errors.filter((error) => !isValidatorNote(error));
+  const validatorNotes = errors.filter(isValidatorNote);
+  const agentNotes = detail.run_notes.filter((note) => !isValidatorNote(note));
   const slowestMs = Math.max(...timings.map((timing) => timing.ms), 1);
   const assumptions = [...new Set([...detail.assumptions, ...(brief?.run_notes.assumptions ?? [])])];
   const fetchLog = detail.fetch_log;
@@ -143,7 +199,7 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
       </NoteCard>
 
       <NoteCard title="Search and fetching">
-        <dl className="grid grid-cols-3 gap-2 text-center">
+        <dl className="grid grid-cols-3 gap-2 text-center sm:grid-cols-5">
           {[
             { label: "Fetch attempts", value: fetchLog.length > 0 ? attemptCount : brief?.run_notes.fetch_attempts },
             {
@@ -153,6 +209,8 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
                 (fetchLog.length > 0 ? fetchLog.reduce((sum, attempt) => sum + attempt.fetched, 0) : undefined),
             },
             { label: "Relevant", value: detail.stats?.postings_relevant ?? brief?.run_notes.postings_relevant },
+            { label: "Overseas", value: detail.stats?.excluded_overseas },
+            { label: "Not relevant", value: detail.stats?.excluded_not_relevant },
           ].map((item) => (
             <div key={item.label} className="flex flex-col-reverse rounded-lg bg-muted/60 p-3">
               <dt className="text-xs text-muted-foreground">{item.label}</dt>
@@ -172,10 +230,10 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
             <dd>Last {plan.max_days_old} days, up to {plan.target_postings} postings</dd>
           </dl>
         )}
-        {detail.run_notes.length > 0 && (
+        {agentNotes.length > 0 && (
           <div className="mt-4">
             <h3 className="mb-2 text-sm font-medium">Agent notes</h3>
-            <BulletList items={detail.run_notes} empty="" />
+            <BulletList items={agentNotes} empty="" />
           </div>
         )}
       </NoteCard>
@@ -197,18 +255,48 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
         </NoteCard>
       </div>
 
+      {detail.batch_results.length > 0 && (
+        <div className="lg:col-span-2">
+          <NoteCard
+            title="Batch analysis"
+            description="Postings split into batches that the model read in parallel: relevance, overseas, seniority level and skills. Overseas and not-relevant postings are left out of every number."
+          >
+            <BatchTable batches={detail.batch_results} />
+          </NoteCard>
+        </div>
+      )}
+
       <NoteCard title="Errors" description="Failed fetches and steps. The run carries on where it safely can.">
-        {errors.length === 0 ? (
+        {problems.length === 0 ? (
           <p className="text-sm text-muted-foreground">No errors.</p>
         ) : (
           <ul className="space-y-2 text-sm">
-            {errors.map((error, index) => (
+            {problems.map((error, index) => (
               <li key={`${index}-${error}`} className="flex gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-destructive">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
                 <span className="font-mono text-xs leading-relaxed">{error}</span>
               </li>
             ))}
           </ul>
+        )}
+        {validatorNotes.length > 0 && (
+          <div className="mt-4 space-y-2">
+            <h3 className="flex items-center gap-1.5 text-sm font-medium text-muted-foreground">
+              <ShieldCheck className="size-4" aria-hidden="true" />
+              Number checks
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              The validator removed wording whose numbers it couldn&apos;t match to the computed stats. This is the check
+              working, not a failure.
+            </p>
+            <ul className="space-y-1.5 text-xs text-muted-foreground">
+              {validatorNotes.map((note, index) => (
+                <li key={`${index}-${note}`} className="rounded-md bg-muted/60 px-2.5 py-1.5 font-mono leading-relaxed">
+                  {note}
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
       </NoteCard>
 
@@ -231,7 +319,10 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
               <TableBody>
                 {timings.map((timing, index) => (
                   <TableRow key={`${index}-${timing.node}`}>
-                    <TableCell>{nodeLabel(timing.node)}</TableCell>
+                    <TableCell>
+                      {nodeLabel(timing.node)}
+                      {isBatchNode(timing.node) && <span className="ml-1.5 text-xs text-muted-foreground">(parallel)</span>}
+                    </TableCell>
                     <TableCell className="hidden font-mono text-xs text-muted-foreground sm:table-cell">{timing.node}</TableCell>
                     <TableCell>
                       <div className="h-1.5 rounded-full bg-muted" aria-hidden="true">
@@ -246,6 +337,11 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
                 <TableRow>
                   <TableCell colSpan={3} className="font-medium">
                     Total agent time
+                    {hasBatches && (
+                      <span className="block text-xs font-normal text-muted-foreground">
+                        Parallel batches count once, as the slowest.
+                      </span>
+                    )}
                   </TableCell>
                   <TableCell className="text-right font-medium tabular-nums">{formatDuration(totalMs)}</TableCell>
                 </TableRow>

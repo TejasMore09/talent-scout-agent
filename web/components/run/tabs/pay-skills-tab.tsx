@@ -12,7 +12,7 @@ import { EvidenceLink, useShowEvidence } from "@/components/run/evidence-link";
 import { ConfidenceChip } from "@/components/run/status-badges";
 import { EmptyState } from "@/components/states";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import type { PayPeriod, PayStats, SkillCount, Stats } from "@/lib/api/types";
+import type { PayPeriod, PayStats, Stats } from "@/lib/api/types";
 import { formatDate, formatMoney, formatPercent, plural } from "@/lib/format";
 
 function KpiTile({ label, value, detail }: { label: string; value: ReactNode; detail?: ReactNode }) {
@@ -224,25 +224,38 @@ function SalaryDistribution({ stats }: { stats: Stats }) {
   );
 }
 
-function TopSkills({ skills, stats }: { skills: SkillCount[]; stats: Stats }) {
-  const data = skills.map((skill) => ({ ...skill, label: `${skill.count} · ${formatPercent(skill.share)}` }));
+/** stats.skills (top 10, from the batch analysis): a bar chart plus a list whose counts link to postings. */
+function TopSkills({ stats }: { stats: Stats }) {
+  const showEvidence = useShowEvidence();
+  const data = stats.skills.map((skill, index) => ({
+    ...skill,
+    index,
+    label: `${skill.count} · ${formatPercent(skill.share)}`,
+  }));
+  const openSkill = (index: number): void => showEvidence?.(`skills.${index}.count`, `the skill ${data[index].skill}`);
 
   return (
     <Card>
       <CardHeader>
         <CardTitle>Top skills</CardTitle>
         <CardDescription>
-          Postings mentioning each skill (counted once per posting), out of {stats.postings_relevant} relevant postings.
+          Relevant postings asking for each skill (counted once per posting), out of {stats.postings_relevant}. Skills
+          were read from{" "}
+          <EvidenceLink path="postings_with_skills" metric="the postings skills were read from">
+            {plural(stats.postings_with_skills, "posting")}
+          </EvidenceLink>
+          . Click a skill to see its postings.
         </CardDescription>
         <CardAction>
           <ConfidenceChip confidence={stats.confidence.skills} reason={stats.confidence.reasons.skills} />
         </CardAction>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
         {data.length === 0 ? (
-          <EmptyState title="No skills found" />
+          <EmptyState title="No skills found" description="The analysis read no skills from the relevant postings." />
         ) : (
-          <figure>
+          <>
+            {/* The chart is a visual aid; the table below carries the same data and the links. */}
             <div style={{ height: Math.max(data.length * 34, 120) }} aria-hidden="true">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={data} layout="vertical" margin={{ top: 0, right: 72, bottom: 0, left: 8 }}>
@@ -258,18 +271,45 @@ function TopSkills({ skills, stats }: { skills: SkillCount[]; stats: Stats }) {
                   <Tooltip
                     cursor={{ fill: "var(--muted)" }}
                     contentStyle={tooltipStyle}
-                    formatter={(value) => [`${String(value)} postings`, "Mentioned in"]}
+                    formatter={(value) => [`${String(value)} postings`, "Asked for in"]}
                   />
-                  <Bar dataKey="count" fill="var(--chart-2)" radius={[0, 4, 4, 0]} barSize={18}>
+                  <Bar
+                    dataKey="count"
+                    fill="var(--chart-2)"
+                    radius={[0, 4, 4, 0]}
+                    barSize={18}
+                    className="cursor-pointer"
+                    onClick={(_entry, index) => openSkill(index)}
+                  >
                     <LabelList dataKey="label" position="right" fontSize={11} fill="var(--muted-foreground)" />
                   </Bar>
                 </BarChart>
               </ResponsiveContainer>
             </div>
-            <figcaption className="sr-only">
-              {data.map((skill) => `${skill.skill}: ${skill.count} postings (${formatPercent(skill.share)})`).join("; ")}
-            </figcaption>
-          </figure>
+            <table className="w-full text-sm">
+              <caption className="sr-only">Top skills with the number and share of relevant postings</caption>
+              <thead>
+                <tr className="border-b text-left text-xs text-muted-foreground">
+                  <th scope="col" className="py-1.5 font-medium">Skill</th>
+                  <th scope="col" className="py-1.5 text-right font-medium">Postings</th>
+                  <th scope="col" className="py-1.5 text-right font-medium">Share</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.map((skill) => (
+                  <tr key={skill.skill} className="border-b last:border-0">
+                    <th scope="row" className="py-1.5 text-left font-normal">{skill.skill}</th>
+                    <td className="py-1.5 text-right tabular-nums">
+                      <EvidenceLink path={`skills.${skill.index}.count`} metric={`the skill ${skill.skill}`}>
+                        {skill.count}
+                      </EvidenceLink>
+                    </td>
+                    <td className="py-1.5 text-right text-muted-foreground tabular-nums">{formatPercent(skill.share)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </>
         )}
       </CardContent>
     </Card>
@@ -361,7 +401,7 @@ function EmployersAndRecency({ stats }: { stats: Stats }) {
   );
 }
 
-export function PaySkillsTab({ stats, skills }: { stats: Stats | null; skills: SkillCount[] }) {
+export function PaySkillsTab({ stats }: { stats: Stats | null }) {
   if (!stats) {
     return <EmptyState title="No stats for this run" description="Stats are computed once postings are analysed." />;
   }
@@ -415,7 +455,7 @@ export function PaySkillsTab({ stats, skills }: { stats: Stats | null; skills: S
       </div>
 
       <div className="grid gap-6 lg:grid-cols-2">
-        <TopSkills skills={skills} stats={stats} />
+        <TopSkills stats={stats} />
         <EmployersAndRecency stats={stats} />
       </div>
     </div>

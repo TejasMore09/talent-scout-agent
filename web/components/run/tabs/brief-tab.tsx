@@ -1,23 +1,31 @@
 "use client";
 
 /** The brief: summary, hiring outlook, insights with confidence and evidence counts, recommendations. */
-import { Briefcase, FileText, Gauge, Lightbulb, Wallet } from "lucide-react";
+import { Briefcase, Calculator, FileText, Gauge, Lightbulb, Wallet } from "lucide-react";
 
 import { EvidenceLink } from "@/components/run/evidence-link";
 import { ConfidenceChip, LimitedDataBadge, OutlookBadge } from "@/components/run/status-badges";
 import { EmptyState } from "@/components/states";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import type { MarketBrief, OutlookSignal, Stats } from "@/lib/api/types";
+import type { Insight, MarketBrief, OutlookRating, OutlookSignal, Stats } from "@/lib/api/types";
 import { formatPercent, plural } from "@/lib/format";
 
-/** The outlook signals in display order, with the most points each can earn (7 in total). */
-const SIGNALS: readonly { key: OutlookSignal; label: string; max: number }[] = [
-  { key: "kept", label: "Relevant postings", max: 2 },
-  { key: "share_7d", label: "Posted in the last 7 days", max: 2 },
-  { key: "distinct_employers", label: "Distinct employers", max: 2 },
-  { key: "pay_spread", label: "Pay spread (P75 ÷ P25)", max: 1 },
+/** The outlook signals in display order; the points each can earn come from stats.outlook.max_points. */
+const SIGNALS: readonly { key: OutlookSignal; label: string }[] = [
+  { key: "kept", label: "Relevant postings" },
+  { key: "share_7d", label: "Posted in the last 7 days" },
+  { key: "distinct_employers", label: "Distinct employers" },
+  { key: "pay_spread", label: "Pay spread (P75 ÷ P25)" },
 ];
+
+/** "0–2 points: Favourable · 3–4: Competitive · 5–7: Hard to fill", from the backend's bands. */
+function bandsText(bands: Stats["outlook"]["rating_bands"]): string {
+  return (Object.entries(bands) as [OutlookRating, [number, number]][])
+    .sort((a, b) => a[1][0] - b[1][0])
+    .map(([rating, [min, max]], index) => `${min}–${max}${index === 0 ? " points" : ""}: ${rating}`)
+    .join(" · ");
+}
 
 function signalValue(key: OutlookSignal, outlook: Stats["outlook"]): string {
   const value = outlook.signals[key];
@@ -30,6 +38,7 @@ function signalValue(key: OutlookSignal, outlook: Stats["outlook"]): string {
 /** The outlook from the stats: rating, confidence, the rule's basis verbatim and the points behind it. */
 function OutlookCard({ stats, briefReason }: { stats: Stats; briefReason: string }) {
   const { outlook } = stats;
+  const maxTotal = Object.values(outlook.max_points).reduce((sum, points) => sum + points, 0);
   return (
     <Card>
       <CardHeader>
@@ -70,7 +79,7 @@ function OutlookCard({ stats, briefReason }: { stats: Stats; briefReason: string
                   </EvidenceLink>
                 </td>
                 <td className="py-1.5 text-right tabular-nums">
-                  {outlook.points[signal.key]} / {signal.max}
+                  {outlook.points[signal.key]} / {outlook.max_points[signal.key]}
                 </td>
               </tr>
             ))}
@@ -79,12 +88,12 @@ function OutlookCard({ stats, briefReason }: { stats: Stats; briefReason: string
             <tr className="border-t font-medium">
               <th scope="row" className="py-1.5 text-left">Total</th>
               <td />
-              <td className="py-1.5 text-right tabular-nums">{outlook.total_points} / 7</td>
+              <td className="py-1.5 text-right tabular-nums">{outlook.total_points} / {maxTotal}</td>
             </tr>
           </tfoot>
         </table>
         <p className="text-xs text-muted-foreground">
-          0–2 points: Favourable · 3–4: Competitive · 5–7: Hard to fill.
+          {bandsText(outlook.rating_bands)}.
           {outlook.limited_data && " With limited data the rating is adjusted, as the basis above says."}
         </p>
       </CardContent>
@@ -92,10 +101,40 @@ function OutlookCard({ stats, briefReason }: { stats: Stats; briefReason: string
   );
 }
 
+/** One insight: the finding, its confidence (lowest of its facts) and a link to the postings behind it. */
+function InsightItem({ insight, computed }: { insight: Insight; computed: boolean }) {
+  const facts = insight.evidence_keys.length;
+  return (
+    <li className="rounded-xl border bg-card p-4">
+      <p className="leading-relaxed">{insight.finding}</p>
+      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <ConfidenceChip
+          confidence={insight.confidence}
+          reason={
+            computed
+              ? "The confidence of the demand numbers this share is computed from"
+              : `The lowest confidence among the ${plural(facts, "fact")} this insight cites`
+          }
+        />
+        <EvidenceLink path={insight.evidence_keys} metric={`the insight “${insight.finding}”`}>
+          {plural(insight.postings_behind, "posting")}
+        </EvidenceLink>
+        {computed && (
+          <Badge variant="outline" className="gap-1 font-normal">
+            <Calculator className="size-3" aria-hidden="true" />
+            Computed in code
+          </Badge>
+        )}
+      </div>
+    </li>
+  );
+}
+
 export function BriefTab({ brief, stats }: { brief: MarketBrief | null; stats: Stats | null }) {
   if (!brief) {
     return <EmptyState title="No brief for this run" description="The run ended before a brief was written." />;
   }
+  const rec = stats?.recommendation ?? null;
 
   return (
     <div className="grid gap-6 lg:grid-cols-3">
@@ -129,14 +168,13 @@ export function BriefTab({ brief, stats }: { brief: MarketBrief | null; stats: S
             <EmptyState title="No insights" description="The evidence was too thin to state findings." />
           ) : (
             <ul className="space-y-3">
-              {brief.insights.map((insight) => (
-                <li key={insight.finding} className="rounded-xl border bg-card p-4">
-                  <p className="leading-relaxed">{insight.finding}</p>
-                  <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    <ConfidenceChip confidence={insight.confidence} />
-                    <span>Based on {plural(insight.postings_behind, "posting")}</span>
-                  </div>
-                </li>
+              {brief.insights.map((insight, index) => (
+                <InsightItem
+                  key={insight.finding}
+                  insight={insight}
+                  // When a seniority was asked for, the backend appends that insight last, written in code.
+                  computed={Boolean(stats?.seniority) && index === brief.insights.length - 1}
+                />
               ))}
             </ul>
           )}
@@ -156,6 +194,15 @@ export function BriefTab({ brief, stats }: { brief: MarketBrief | null; stats: S
                 Job title
               </dt>
               <dd className="text-lg font-semibold">{brief.recommendations.job_title}</dd>
+              {rec && rec.job_title_count > 0 && (
+                <dd className="text-xs text-muted-foreground">
+                  Used in{" "}
+                  <EvidenceLink path="recommendation.job_title_count" metric={`the title “${rec.job_title}”`}>
+                    {plural(rec.job_title_count, "posting")}
+                  </EvidenceLink>
+                  , the most common title once seniority words are removed.
+                </dd>
+              )}
             </div>
             <div className="space-y-1">
               <dt className="flex items-center gap-1.5 text-xs font-medium tracking-wide text-muted-foreground uppercase">
@@ -163,16 +210,39 @@ export function BriefTab({ brief, stats }: { brief: MarketBrief | null; stats: S
                 Salary band
               </dt>
               <dd className="font-medium">{brief.recommendations.salary_band}</dd>
+              {rec && rec.salary_low !== null && stats && (
+                <dd className="text-xs text-muted-foreground">
+                  Disclosed P25–P75, rounded; from{" "}
+                  <EvidenceLink path="recommendation.salary_low" metric="the salary band">
+                    {plural(stats.pay.used_count, "usable salary", "usable salaries")}
+                  </EvidenceLink>
+                  .
+                </dd>
+              )}
             </div>
             <div className="space-y-2">
               <dt className="text-xs font-medium tracking-wide text-muted-foreground uppercase">Lead with these skills</dt>
               <dd>
+                {brief.recommendations.lead_skills.length === 0 && (
+                  <p className="text-sm text-muted-foreground">Not enough skill evidence (each needs 2+ postings).</p>
+                )}
                 <ul className="flex flex-wrap gap-1.5">
-                  {brief.recommendations.lead_skills.map((skill) => (
-                    <li key={skill}>
-                      <Badge variant="secondary">{skill}</Badge>
-                    </li>
-                  ))}
+                  {brief.recommendations.lead_skills.map((skill) => {
+                    const index = stats?.skills.findIndex((entry) => entry.skill === skill) ?? -1;
+                    const count = index >= 0 ? stats?.skills[index].count : undefined;
+                    return (
+                      <li key={skill}>
+                        <Badge variant="secondary">
+                          {skill}
+                          {count !== undefined && (
+                            <EvidenceLink path={`skills.${index}.count`} metric={`the skill ${skill}`}>
+                              {count}
+                            </EvidenceLink>
+                          )}
+                        </Badge>
+                      </li>
+                    );
+                  })}
                 </ul>
               </dd>
             </div>

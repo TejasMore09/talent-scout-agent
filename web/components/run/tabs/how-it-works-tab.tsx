@@ -1,7 +1,7 @@
 /** The agent's graph as an SVG diagram, with the nodes this run executed highlighted. */
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { NodeTiming } from "@/lib/api/types";
-import { GRAPH_NODES, type NodeKind } from "@/lib/graph-nodes";
+import { GRAPH_NODES, graphNode, type NodeKind } from "@/lib/graph-nodes";
 import { cn } from "@/lib/utils";
 
 // ---------- Layout (SVG units) ----------
@@ -257,7 +257,7 @@ function Legend({ showRunPath }: { showRunPath: boolean }) {
 }
 
 export function HowItWorksTab({ timings }: { timings: NodeTiming[] }) {
-  const executed = new Set(timings.map((timing) => timing.node));
+  const executed = new Set(timings.map((timing) => graphNode(timing.node)));
 
   return (
     <div className="grid gap-6 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">

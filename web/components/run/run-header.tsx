@@ -1,13 +1,57 @@
 "use client";
 
 import Link from "next/link";
-import { ChevronLeft, FileDown, FileJson } from "lucide-react";
+import { ChevronLeft, FileDown, FileJson, Loader2 } from "lucide-react";
 
 import { LimitedDataBadge, OutlookBadge, RunStatusBadge } from "@/components/run/status-badges";
 import { Button } from "@/components/ui/button";
 import type { RunDetail } from "@/lib/api/types";
-import { briefToMarkdown, downloadFile, exportFileStem } from "@/lib/brief-export";
+import { exportFileStem } from "@/lib/brief-export";
 import { formatDateTime } from "@/lib/format";
+import { useDownloadBrief, type BriefFormat } from "@/lib/queries";
+
+const PROXY_LABEL = /\s*\([^)]*postings used as a proxy\)$/;
+
+const DOWNLOADS: readonly { format: BriefFormat; label: string; icon: typeof FileJson }[] = [
+  { format: "json", label: "Download JSON", icon: FileJson },
+  { format: "md", label: "Download Markdown", icon: FileDown },
+];
+
+/**
+ * brief.json ({brief, stats}) and brief.md from the API. Disabled until the run has a brief
+ * (the API would answer 409 brief_not_ready); shows a spinner while fetching and any error below.
+ */
+function BriefDownloads({ detail }: { detail: RunDetail }) {
+  const download = useDownloadBrief(detail.run.run_id, exportFileStem(detail));
+  const ready = detail.brief !== null;
+  const busy = download.isPending ? download.variables : null;
+
+  return (
+    <div className="flex shrink-0 flex-col items-start gap-1.5 sm:items-end">
+      <div className="flex gap-2" role="group" aria-label="Download the brief">
+        {DOWNLOADS.map(({ format, label, icon: Icon }) => (
+          <Button
+            key={format}
+            variant="outline"
+            size="sm"
+            disabled={!ready || download.isPending}
+            aria-busy={busy === format}
+            onClick={() => download.mutate(format)}
+          >
+            {busy === format ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Icon aria-hidden="true" />}
+            {label}
+          </Button>
+        ))}
+      </div>
+      {!ready && <p className="text-xs text-muted-foreground">No brief to download: the run ended before one was written.</p>}
+      {download.isError && (
+        <p role="alert" className="text-xs text-destructive">
+          Download failed: {download.error.message}
+        </p>
+      )}
+    </div>
+  );
+}
 
 /** Role, location, outlook and status of a run, with brief downloads. */
 export function RunHeader({ detail }: { detail: RunDetail }) {
@@ -15,17 +59,10 @@ export function RunHeader({ detail }: { detail: RunDetail }) {
   // The rating is computed in code (stats.outlook); the brief repeats it.
   const outlook = stats?.outlook.rating ?? brief?.hiring_outlook.rating ?? null;
   const role = brief?.role ?? request?.role ?? run.request_text;
-  const location = brief?.location ?? request?.location ?? null;
+  // The backend labels a fallback brief's location "Kochi (India-wide postings used as a proxy)";
+  // the banner under the header says that already, so the title keeps just the place.
+  const location = (brief?.location ?? request?.location ?? null)?.replace(PROXY_LABEL, "") ?? null;
   const market = [run.country?.toUpperCase(), run.currency].filter(Boolean).join(" · ");
-
-  const downloadJson = (): void => {
-    // The brief itself when there is one; otherwise the whole run detail, so nothing is lost.
-    const content = JSON.stringify(brief ?? detail, null, 2);
-    downloadFile(`${exportFileStem(detail)}.json`, content, "application/json");
-  };
-  const downloadMarkdown = (): void => {
-    downloadFile(`${exportFileStem(detail)}.md`, briefToMarkdown(detail), "text/markdown");
-  };
 
   return (
     <header className="space-y-4">
@@ -51,19 +88,8 @@ export function RunHeader({ detail }: { detail: RunDetail }) {
             <span>· {formatDateTime(run.created_at)}</span>
           </div>
         </div>
-        {/* Downloads once the run has finished: the brief, or the failed run's detail for debugging. */}
-        {(run.status === "completed" || run.status === "failed") && (
-          <div className="flex shrink-0 gap-2" role="group" aria-label="Download brief">
-            <Button variant="outline" size="sm" onClick={downloadMarkdown}>
-              <FileDown aria-hidden="true" />
-              Markdown
-            </Button>
-            <Button variant="outline" size="sm" onClick={downloadJson}>
-              <FileJson aria-hidden="true" />
-              JSON
-            </Button>
-          </div>
-        )}
+        {/* Downloads once the run has finished; a failed run shows them disabled, with the reason. */}
+        {(run.status === "completed" || run.status === "failed") && <BriefDownloads detail={detail} />}
       </div>
     </header>
   );
