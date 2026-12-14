@@ -5,7 +5,7 @@
 import type { NodeTiming, QaPair, RunRecord } from "@/lib/api/types";
 
 /** Which scripted path a mock run follows. */
-export type MockScenario = "clear" | "clarify" | "scarce" | "failure";
+export type MockScenario = "clear" | "clarify" | "scarce" | "unsupported" | "failure";
 
 /** What a clarifying question asks about, so its answer can be applied. */
 export type QuestionKind = "role" | "seniority" | "location";
@@ -34,7 +34,7 @@ export interface StoredRun {
 }
 
 /** Bump the version when the seed runs change, so browsers reseed. */
-const STORAGE_KEY = "scout-mock-runs-v3";
+const STORAGE_KEY = "scout-mock-runs-v4";
 
 /** Used during server rendering and when localStorage is unavailable. */
 let memoryStore: Record<string, StoredRun> | null = null;
@@ -83,9 +83,10 @@ export function saveRun(run: StoredRun): void {
 
 // ---------- Seed data ----------
 
+const UNDERSTAND_TIMING: NodeTiming = { node: "understand_request", ms: 3410 };
+
 const FULL_TIMINGS: NodeTiming[] = [
-  { node: "intake", ms: 2840 },
-  { node: "assess_clarity", ms: 2310 },
+  UNDERSTAND_TIMING,
   { node: "plan_search", ms: 1816 },
   { node: "fetch_agent", ms: 1490 },
   { node: "tools", ms: 2168 },
@@ -100,7 +101,7 @@ const FULL_TIMINGS: NodeTiming[] = [
 
 /** A run that broadened twice before falling back to country-wide postings. */
 const SCARCE_TIMINGS: NodeTiming[] = [
-  ...FULL_TIMINGS.slice(0, 6),
+  ...FULL_TIMINGS.slice(0, 5),
   { node: "broaden", ms: 3 },
   { node: "fetch_agent", ms: 1380 },
   { node: "tools", ms: 1928 },
@@ -109,8 +110,11 @@ const SCARCE_TIMINGS: NodeTiming[] = [
   { node: "fetch_agent", ms: 1270 },
   { node: "tools", ms: 1688 },
   { node: "collect_postings", ms: 34 },
-  ...FULL_TIMINGS.slice(6),
+  ...FULL_TIMINGS.slice(5),
 ];
+
+/** Adzuna has no postings for the country: one empty search, no batches, a template brief. */
+const UNSUPPORTED_TIMINGS: NodeTiming[] = [...FULL_TIMINGS.slice(0, 5), ...FULL_TIMINGS.slice(6)];
 
 function record(fields: Partial<RunRecord> & Pick<RunRecord, "run_id" | "request_text">): RunRecord {
   return {
@@ -168,7 +172,7 @@ function seedRuns(): Record<string, StoredRun> {
         updated_at: "2026-12-13T15:41:30.000Z",
       }),
       scenario: "clarify",
-      resolved: { role: "Software Engineer", location: "Austin" },
+      resolved: { role: "Software Engineer", location: "Houston" },
       round: 1,
       pendingQuestions: [],
       qaLog: [
@@ -176,10 +180,11 @@ function seedRuns(): Record<string, StoredRun> {
           question: "What kind of engineer are you hiring for (e.g. software, data, mechanical)?",
           answer: "Software engineer",
         },
-        { question: "All of Texas, or a specific city (e.g. Austin, Dallas, Houston)?", answer: "Austin" },
+        { question: "All of Texas, or a specific city (e.g. Austin, Dallas, Houston)?", answer: "Houston" },
       ],
       assumptions: [],
-      timings: [{ node: "clarify", ms: 12 }, ...FULL_TIMINGS],
+      // understand_request runs again after the answers.
+      timings: [UNDERSTAND_TIMING, { node: "clarify", ms: 12 }, ...FULL_TIMINGS],
     },
     {
       record: record({
@@ -202,7 +207,7 @@ function seedRuns(): Record<string, StoredRun> {
       ],
       qaLog: [],
       assumptions: [],
-      timings: FULL_TIMINGS.slice(0, 2),
+      timings: FULL_TIMINGS.slice(0, 1),
     },
     {
       record: record({
@@ -251,7 +256,22 @@ function seedRuns(): Record<string, StoredRun> {
       pendingQuestions: [],
       qaLog: [],
       assumptions: [],
-      timings: FULL_TIMINGS.slice(0, 4),
+      timings: FULL_TIMINGS.slice(0, 3),
+    },
+    {
+      record: record({
+        run_id: "9b6e2d47-0f3a-4c81-b5d2-7a4e1c8f3b60",
+        request_text: "Nurse, Tokyo",
+        created_at: "2026-12-14T09:12:30.000Z",
+        updated_at: "2026-12-14T09:12:48.000Z",
+      }),
+      scenario: "unsupported",
+      resolved: { role: "Nurse", location: "Tokyo" },
+      round: 0,
+      pendingQuestions: [],
+      qaLog: [],
+      assumptions: [],
+      timings: UNSUPPORTED_TIMINGS,
     },
   ];
   return Object.fromEntries(runs.map((run) => [run.record.run_id, run]));

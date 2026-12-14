@@ -8,6 +8,7 @@
  *    falls back to country-wide postings (limited data, confidence Low)
  *  - a lone generic role, or no location     → pauses with 2 clarifying questions
  *    (e.g. "Engineer, Texas", "Data Analyst")
+ *  - a city in a country Adzuna doesn't cover ("Nurse, Tokyo") → completes with 0 postings
  *  - anything else ("Data Analyst, Bangalore") → runs straight to a brief
  * A seniority word in the request ("Fresher Data Analyst, Pune") is recorded, never searched,
  * and the brief ends with the code-written seniority insight.
@@ -34,6 +35,9 @@ import {
   buildBatches,
   buildBrief,
   computeStats,
+  filterSkills,
+  funnelLine,
+  skillsDroppedNote,
   currencyForCountry,
   generatePostings,
   inferCountry,
@@ -66,14 +70,13 @@ interface ScriptStep {
   parallel?: boolean; // finishes alongside the step before it (Send branches)
 }
 
-const INTAKE_STEPS: ScriptStep[] = [
-  { node: "intake", label: "Request parsed", ms: 2840 },
-  { node: "assess_clarity", label: "Clarity checked", ms: 2310 },
-];
+/** One LLM call parses the request and judges whether it is clear enough to search. */
+const UNDERSTAND_STEPS: ScriptStep[] = [{ node: "understand_request", label: "Request understood", ms: 3410 }];
 
+/** After the answers, understand_request runs again on the request plus the Q&A so far. */
 const AFTER_ANSWERS_STEPS: ScriptStep[] = [
   { node: "clarify", label: "Answers recorded", ms: 12 },
-  { node: "assess_clarity", label: "Clarity checked", ms: 1980 },
+  { node: "understand_request", label: "Request understood", ms: 3120 },
 ];
 
 const FAILURE_MESSAGE = "fetch: Adzuna HTTP 503 on page 1 after 3 attempts";
@@ -90,6 +93,30 @@ const nowIso = (): string => new Date().toISOString();
 // ---------- Reading the request text ----------
 
 const GENERIC_ROLES = new Set(["engineer", "developer", "manager", "analyst", "designer", "consultant"]);
+
+/** Places in countries Adzuna doesn't cover: the run completes with no postings. */
+const UNSUPPORTED_PLACES: Record<string, { code: string; name: string; currency: string }> = {
+  tokyo: { code: "jp", name: "Japan", currency: "JPY" },
+  osaka: { code: "jp", name: "Japan", currency: "JPY" },
+  japan: { code: "jp", name: "Japan", currency: "JPY" },
+  seoul: { code: "kr", name: "South Korea", currency: "KRW" },
+  "south korea": { code: "kr", name: "South Korea", currency: "KRW" },
+};
+
+function unsupportedCountry(location: string | null): (typeof UNSUPPORTED_PLACES)[string] | null {
+  const text = (location ?? "").toLowerCase();
+  const match = Object.entries(UNSUPPORTED_PLACES).find(([place]) => text.includes(place));
+  return match ? match[1] : null;
+}
+
+/** As plan_search logs it when the planned country has no Adzuna postings. */
+function unsupportedCountryError(code: string): string {
+  const supported = ADZUNA_COUNTRIES.map((country) => country.code).join(", ");
+  return (
+    `plan_search: Adzuna has no job postings for country '${code}', so no market data could be ` +
+    `fetched. Supported countries: ${supported}`
+  );
+}
 
 /** Niche roles with almost no local postings: they show the country-wide fallback. */
 const SCARCE_ROLE = /\b(underwater|welder|glassblower|diver)\b/i;
@@ -110,6 +137,7 @@ function parseRequest(text: string): StoredRun["resolved"] {
 function pickScenario(text: string, parsed: StoredRun["resolved"]): MockScenario {
   if (/fail/i.test(text)) return "failure";
   if (!parsed.location || GENERIC_ROLES.has(parsed.role.toLowerCase())) return "clarify";
+  if (unsupportedCountry(parsed.location)) return "unsupported";
   if (SCARCE_ROLE.test(parsed.role)) return "scarce";
   return "clear";
 }
@@ -154,17 +182,19 @@ function assumptionFor(run: StoredRun, question: PendingQuestion): string {
 
 function marketContext(run: StoredRun): MarketContext {
   const location = run.resolved.location ?? "Bangalore";
-  const country = run.record.country ?? inferCountry(location);
+  const unsupported = unsupportedCountry(location);
+  const country = unsupported?.code ?? run.record.country ?? inferCountry(location);
   return {
     role: run.resolved.role,
     location,
     country,
-    localCurrency: currencyForCountry(country),
+    localCurrency: unsupported?.currency ?? currencyForCountry(country),
     requestedCurrency: run.record.currency,
     requestedSeniority: run.resolved.seniority ?? null,
     asOf: run.record.created_at,
     seed: run.record.run_id,
     scarce: run.scenario === "scarce",
+    unsupported: unsupported !== null,
   };
 }
 
@@ -192,7 +222,8 @@ function seniorityAssumption(seniority: string): string {
 }
 
 function countryName(code: string): string {
-  return ADZUNA_COUNTRIES.find((country) => country.code === code)?.name ?? code.toUpperCase();
+  const unsupported = Object.values(UNSUPPORTED_PLACES).find((place) => place.code === code);
+  return ADZUNA_COUNTRIES.find((country) => country.code === code)?.name ?? unsupported?.name ?? code.toUpperCase();
 }
 
 /** The run note and assumption the backend writes when country-wide postings stand in. */
@@ -258,6 +289,13 @@ function scarceFetchLog(plan: SearchPlan, context: MarketContext, kept: number):
   ];
 }
 
+/** Unsupported country: the model's search returns nothing, and nothing is broadened. */
+function unsupportedFetchLog(plan: SearchPlan): FetchAttempt[] {
+  const where = { location: plan.location, country: plan.country_code, maxDaysOld: plan.max_days_old };
+  const attempt = fetchAttempt(1, "local", plan.title_variants, where, { fetched: 0, newUnique: 0, kept: 0 }, 0);
+  return [{ ...attempt, available: {}, errors: [`Adzuna does not cover country '${plan.country_code}'`] }];
+}
+
 /** Everything a run's research produces, computed from its seeded postings. */
 interface Research {
   context: MarketContext;
@@ -266,6 +304,8 @@ interface Research {
   fetchLog: FetchAttempt[];
   outcome: FetchOutcome;
   batches: BatchResult[];
+  /** Skill names the filter dropped (vague or restating the role), most common first. */
+  droppedSkills: string[];
   stats: Stats;
 }
 
@@ -273,16 +313,21 @@ function simulateResearch(run: StoredRun): Research {
   const context = marketContext(run);
   const plan = searchPlan(context);
   const generated = generatePostings(context);
-  const fetchLog = context.scarce
-    ? scarceFetchLog(plan, context, generated.length)
-    : clearFetchLog(plan, generated.length);
+  const droppedSkills = filterSkills(generated, plan.title_variants);
+  const fetchLog = context.unsupported
+    ? unsupportedFetchLog(plan)
+    : context.scarce
+      ? scarceFetchLog(plan, context, generated.length)
+      : clearFetchLog(plan, generated.length);
   const outcome: FetchOutcome = {
     fetchAttempts: Math.max(...fetchLog.map((attempt) => attempt.attempt)),
     countryFallback: fetchLog.some((attempt) => attempt.scope === "country"),
     postingsFetched: fetchLog.reduce((sum, attempt) => sum + attempt.fetched, 0),
+    postingsUnique: fetchLog.reduce((sum, attempt) => sum + attempt.new_unique, 0),
   };
   const stats = computeStats(generated, context, outcome);
-  return { context, plan, generated, fetchLog, outcome, batches: buildBatches(generated, context.seed), stats };
+  const batches = buildBatches(generated, context.seed);
+  return { context, plan, generated, fetchLog, outcome, batches, droppedSkills, stats };
 }
 
 /** "Attempt 1: 4 title(s), 101 fetched → 92 unique → 74 kept (18 unrelated titles dropped)" */
@@ -354,9 +399,7 @@ function researchSteps(research: Research): ScriptStep[] {
       node: "compute_stats",
       label: "Market numbers computed",
       ms: 21,
-      detail:
-        `${stats.postings_relevant} relevant postings, ${stats.pay.used_count} usable salaries; outlook ` +
-        `${stats.outlook.rating}${stats.outlook.limited_data ? " (limited data)" : ""}`,
+      detail: stats.funnel ? `Funnel: ${funnelLine(stats.funnel)}` : null,
     },
     { node: "write_brief", label: "Brief written", ms: 5920, detail: writeBriefNote(research) },
     { node: "render", label: "Brief rendered", ms: 6 },
@@ -420,6 +463,8 @@ function buildDetail(run: StoredRun): RunDetail {
   const timings = research ? timingsWithBatches(run, research.batches) : run.timings;
   const validatorErrors = research ? (run.validatorErrors ?? []) : [];
   const errors = [
+    ...(research?.context.unsupported ? [unsupportedCountryError(research.context.country)] : []),
+    ...fetchLog.flatMap((attempt) => (run.record.error ? [] : attempt.errors.map((error) => `fetch: ${error}`))),
     ...(run.record.error ? [run.record.error] : []),
     ...(research?.batches.flatMap(batchErrors) ?? []),
     ...validatorErrors,
@@ -434,7 +479,20 @@ function buildDetail(run: StoredRun): RunDetail {
   runNotes.push(...fetchLog.map(attemptNote));
   if (research && countryFallback) runNotes.push(fallbackNote(research.context));
   if (research) {
-    runNotes.push(...research.batches.map(batchNote), mergeNote(research.generated), writeBriefNote(research));
+    const { stats: researched } = research;
+    const dropped = skillsDroppedNote(research.droppedSkills);
+    const concentration = researched.employer_concentration;
+    runNotes.push(...research.batches.map(batchNote), mergeNote(research.generated));
+    if (dropped) runNotes.push(dropped);
+    if (researched.funnel) runNotes.push(`Funnel: ${funnelLine(researched.funnel)}`);
+    if (concentration) {
+      runNotes.push(
+        `Employer concentration: ${concentration.name} posted ${concentration.count} of ` +
+          `${researched.postings_relevant} relevant postings (${Math.round(concentration.share * 100)}%); ` +
+          "counts lean on one employer",
+      );
+    }
+    runNotes.push(writeBriefNote(research));
     runNotes.push(...validatorErrors);
   }
   if (run.record.status === "awaiting_input") runNotes.push("Paused: waiting for answers to clarifying questions");
@@ -471,8 +529,10 @@ function buildDetail(run: StoredRun): RunDetail {
   return {
     run: run.record,
     summary: {
-      role: brief?.role ?? run.resolved.role,
-      location: brief?.location ?? run.resolved.location ?? "",
+      // As run_summary: the parsed request, plus the place first searched (never a proxy label).
+      role: run.resolved.role,
+      location: run.resolved.location,
+      searched_location: fetchLog[0]?.location || plan?.location || run.resolved.location,
       plan,
       postings: stats?.postings_relevant ?? 0,
       fetch_attempts: Math.max(0, ...fetchLog.map((attempt) => attempt.attempt)),
@@ -533,16 +593,16 @@ type Ending =
 /** Works out the steps to emit from the run's current checkpoint, and how the segment ends. */
 function planSegment(run: StoredRun): { steps: ScriptStep[]; ending: Ending } {
   if (run.scenario === "failure") {
-    return { steps: [...INTAKE_STEPS, ...failureSteps(run)], ending: { kind: "error", message: FAILURE_MESSAGE } };
+    return { steps: [...UNDERSTAND_STEPS, ...failureSteps(run)], ending: { kind: "error", message: FAILURE_MESSAGE } };
   }
   const research = (): ScriptStep[] => researchSteps(simulateResearch(run));
-  if (run.scenario === "clear" || run.scenario === "scarce") {
-    return { steps: [...INTAKE_STEPS, ...research()], ending: { kind: "done" } };
+  if (run.scenario !== "clarify") {
+    return { steps: [...UNDERSTAND_STEPS, ...research()], ending: { kind: "done" } };
   }
 
   // Clarify scenario.
   if (run.round === 0) {
-    return { steps: INTAKE_STEPS, ending: { kind: "interrupt", questions: firstRoundQuestions(run.resolved) } };
+    return { steps: UNDERSTAND_STEPS, ending: { kind: "interrupt", questions: firstRoundQuestions(run.resolved) } };
   }
   if (run.pendingQuestions.length > 0 && run.round === 1) {
     // Some round-1 answers were blank: ask those once more.

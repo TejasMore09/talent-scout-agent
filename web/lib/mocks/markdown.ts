@@ -3,6 +3,7 @@
  * so a mock download looks like a real one. With the API, the Markdown comes from the server.
  */
 import type { MarketBrief, Posting, Stats } from "@/lib/api/types";
+import { funnelLine } from "@/lib/mocks/fixtures";
 
 const EVIDENCE_SAMPLE = 5;
 
@@ -14,21 +15,21 @@ function money(amount: number | null, currency: string): string {
 
 function keyNumbers(stats: Stats): string[] {
   const { pay, recency } = stats;
+  const funnel = stats.funnel ? funnelLine(stats.funnel) : `${stats.postings_relevant} relevant`;
+  const spread = pay.spread !== null ? `P75 is ${pay.spread.toFixed(2)}x P25` : "n/a";
   const rows: [string, string, string][] = [
-    ["Relevant postings", `${stats.postings_relevant} (of ${stats.postings_fetched} fetched)`, stats.confidence.demand],
+    ["Postings funnel", funnel, stats.confidence.demand],
     ["Posted in the last 7 days", `${recency.le_7d} (${percent(recency.share_7d)} of dated postings)`, stats.confidence.demand],
     ["Distinct employers", String(stats.distinct_employers), stats.confidence.demand],
     ["Median pay (annual)", money(pay.median, pay.currency), stats.confidence.pay],
     ["Pay P25-P75", `${money(pay.p25, pay.currency)} – ${money(pay.p75, pay.currency)}`, stats.confidence.pay],
+    ["Pay spread", spread, stats.confidence.pay],
     [
       "Postings disclosing pay",
       `${pay.disclosed_count} (${percent(pay.disclosure_share)}); ${pay.predicted_only_count} Adzuna estimates not used`,
       stats.confidence.pay,
     ],
   ];
-  if (stats.excluded_overseas || stats.excluded_not_relevant) {
-    rows.push(["Excluded", `${stats.excluded_overseas} overseas, ${stats.excluded_not_relevant} not relevant`, "-"]);
-  }
   return ["| Metric | Value | Confidence |", "|---|---|---|", ...rows.map(([a, b, c]) => `| ${a} | ${b} | ${c} |`)];
 }
 
@@ -59,8 +60,8 @@ export function renderBriefMarkdown(
   if (stats) {
     out.push("## Key numbers", "", ...keyNumbers(stats), "");
     if (stats.skills.length > 0) {
-      out.push("## Top skills", "", "| Skill | Postings | Share |", "|---|---|---|");
-      out.push(...stats.skills.map((s) => `| ${s.skill} | ${s.count} | ${percent(s.share)} |`), "");
+      out.push("## Top skills (ranked by employers asking)", "", "| Skill | Postings | Employers | Share |", "|---|---|---|---|");
+      out.push(...stats.skills.map((s) => `| ${s.skill} | ${s.count} | ${s.employers} | ${percent(s.share)} |`), "");
     }
     if (stats.top_employers.length > 0) {
       out.push("## Top employers", "", ...stats.top_employers.map((e) => `- ${e.name}: ${e.count} postings`), "");
@@ -76,11 +77,10 @@ export function renderBriefMarkdown(
   }
 
   const notes = brief.run_notes;
-  out.push(
-    "## Run notes",
-    "",
-    `- Postings: ${notes.postings_fetched} fetched, ${notes.postings_relevant} relevant; fetch attempts: ${notes.fetch_attempts}`,
-  );
+  const postingsLine = stats?.funnel
+    ? funnelLine(stats.funnel)
+    : `${notes.postings_fetched} fetched, ${notes.postings_relevant} relevant`;
+  out.push("## Run notes", "", `- Postings: ${postingsLine}; fetch attempts: ${notes.fetch_attempts}`);
   notes.questions_asked.forEach((question, index) => {
     out.push(`- Asked: ${question} / Answer: ${notes.answers_given[index] || "(no answer)"}`);
   });

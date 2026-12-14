@@ -2,7 +2,7 @@
  * TypeScript view of docs/API_CONTRACT.md: the single source of truth for every shape
  * the frontend exchanges with the FastAPI backend.
  *
- * Matches the contract as of backend Phase 4. Keep every contract type in this one file
+ * Matches the contract as of backend Phase 5. Keep every contract type in this one file
  * so a contract change is a one-file edit.
  */
 
@@ -43,7 +43,7 @@ export interface RunListResponse {
 
 // ---------- Agent data ----------
 
-/** The parsed hiring request (agent's `intake` step). */
+/** The parsed hiring request (agent's `understand_request` step). */
 export interface HiringRequest {
   raw_text: string;
   role: string | null;
@@ -220,7 +220,9 @@ export interface Stats {
   outlook: OutlookAssessment;
   excluded_overseas: number; // jobs outside the requested country: in no stat
   excluded_not_relevant: number; // another job: in no stat
-  skills: SkillCount[]; // top 10, each skill counted once per posting
+  funnel: Funnel | null; // fetched → unique → title filter → analysed → relevant
+  employer_concentration: EmployerConcentration | null; // top employer > 20% of relevant postings
+  skills: SkillCount[]; // top 10, ranked by employers then postings
   postings_with_skills: number; // postings with at least one skill read
   seniority: SeniorityStats | null; // only when the user asked for a seniority
   recommendation: RecommendationStats | null;
@@ -233,10 +235,29 @@ export interface Stats {
 
 /** One skill: count = relevant postings asking for it; share = count / relevant postings (0..1). */
 export interface SkillCount {
-  skill: string; // canonical name after the alias merge
-  count: number;
-  share: number;
+  skill: string; // canonical name after the alias merge; concrete tools only
+  count: number; // postings asking for it (once per posting)
+  employers: number; // distinct employers asking for it: the ranking key
+  share: number; // count / relevant postings
   posting_ids: string[];
+}
+
+/** The one source for every posting count: relevant + both exclusions = after_title_filter. */
+export interface Funnel {
+  fetched: number; // raw from Adzuna, all attempts
+  unique: number; // after dedupe
+  after_title_filter: number; // kept postings (= RunDetail.postings)
+  analysed: number; // read by the batch analysis
+  relevant: number; // = postings_relevant; every stat uses these
+  excluded_overseas: number;
+  excluded_not_relevant: number;
+}
+
+/** Set when the top employer posted more than 20% of the relevant postings. */
+export interface EmployerConcentration {
+  name: string;
+  count: number; // its relevant postings
+  share: number; // count / relevant postings
 }
 
 export interface Insight {
@@ -328,8 +349,9 @@ export interface BriefData {
 }
 
 export interface RunSummary {
-  role: string;
-  location: string;
+  role: string | null; // the parsed request's role
+  location: string | null; // the parsed request's location
+  searched_location: string | null; // the place first searched, never with a proxy label
   plan: SearchPlan | null;
   postings: number;
   fetch_attempts: number;

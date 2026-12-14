@@ -11,6 +11,7 @@ import { formatMoney, formatPercent, plural } from "@/lib/format";
 import type {
   BatchResult,
   BriefRunNotes,
+  EmployerConcentration,
   Confidence,
   ConfidenceKind,
   FxConversion,
@@ -185,23 +186,37 @@ type SkillWeight = readonly [skill: string, share: number];
 
 const DATA_SKILLS: readonly SkillWeight[] = [
   ["SQL", 0.78], ["Python", 0.56], ["Excel", 0.5], ["Power BI", 0.42], ["Tableau", 0.32],
-  ["Stakeholder communication", 0.3], ["Statistics", 0.26], ["A/B testing", 0.15],
+  ["Google Analytics", 0.3], ["Statistics", 0.26], ["A/B testing", 0.15],
   ["Snowflake", 0.12], ["Looker", 0.11], ["dbt", 0.09],
 ];
 const ENGINEERING_SKILLS: readonly SkillWeight[] = [
   ["TypeScript", 0.52], ["AWS", 0.46], ["React", 0.44], ["Python", 0.4], ["SQL", 0.34],
-  ["Docker", 0.31], ["CI/CD", 0.3], ["Microservices", 0.27], ["Kubernetes", 0.25],
-  ["Java", 0.22], ["Go", 0.14],
+  ["Docker", 0.31], ["CI/CD", 0.3], ["Kubernetes", 0.25], ["Java", 0.22],
 ];
 const TRADES_SKILLS: readonly SkillWeight[] = [
   ["Commercial diving certificate", 0.72], ["MIG welding", 0.66], ["TIG welding", 0.5], ["Offshore safety (BOSIET)", 0.48],
   ["NDT inspection", 0.4], ["Rigging", 0.3], ["Hydraulic tools", 0.26], ["Arc welding", 0.2],
 ];
 const GENERAL_SKILLS: readonly SkillWeight[] = [
-  ["Communication", 0.56], ["Stakeholder management", 0.5], ["Project management", 0.41],
-  ["Excel", 0.4], ["Agile", 0.35], ["Leadership", 0.3], ["Jira", 0.24], ["Budgeting", 0.2],
-  ["Reporting", 0.18],
+  ["Jira", 0.56], ["Confluence", 0.48], ["SQL", 0.41], ["Excel", 0.4], ["Figma", 0.35],
+  ["Amplitude", 0.3], ["Miro", 0.24], ["Productboard", 0.2], ["Mixpanel", 0.18],
 ];
+
+/** Vague names the batch analysis sometimes reads; the skill filter drops them (as the backend does). */
+const VAGUE_EXTRAS: readonly string[] = ["Communication skills", "Problem solving", "Teamwork"];
+
+/** A skill name that only restates the role ("Data analysis" for a Data Analyst): also dropped. */
+function restatingSkillFor(role: string): string {
+  const text = role.toLowerCase();
+  if (/weld/.test(text)) return "Welding";
+  if (/analyst/.test(text)) return "Data analysis";
+  if (/engineer|developer/.test(text)) return "Software development";
+  if (/manager/.test(text)) return "Product management";
+  return `${role} experience`;
+}
+
+/** Houston (the clarified "Engineer, Texas" run): one employer posts many ads for the same skill. */
+const CONCENTRATED_EMPLOYER = { place: /houston/i, name: "Elastic", skill: "Elasticsearch", share: 0.32 };
 
 function skillPoolFor(role: string): readonly SkillWeight[] {
   const text = role.toLowerCase();
@@ -321,6 +336,8 @@ export interface MarketContext {
   seed: string;
   /** Scarce market: only a few postings, found after broadening to the whole country. */
   scarce: boolean;
+  /** Adzuna has no postings for this country: nothing is generated. */
+  unsupported: boolean;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -359,7 +376,9 @@ function analysedLevel(random: Random, title: string): SeniorityLevel {
 }
 
 export function generatePostings(context: MarketContext): GeneratedPosting[] {
+  if (context.unsupported) return [];
   const random = createRandom(context.seed);
+  const concentrated = CONCENTRATED_EMPLOYER.place.test(context.location);
   const profile = COUNTRY_PROFILES[context.country] ?? COUNTRY_PROFILES.us;
   const skillPool = skillPoolFor(context.role);
   const juniorAsked = context.requestedSeniority !== null && levelForWord(context.requestedSeniority) === "junior";
@@ -382,7 +401,8 @@ export function generatePostings(context: MarketContext): GeneratedPosting[] {
   return kinds.map((kind, index): GeneratedPosting => {
     const [variant, payFactor] = pick(random, titles);
     const title = kind === "unrelated" ? pick(random, UNRELATED_TITLE_TEMPLATES)(context.role) : variant;
-    const company = random() < 0.04 ? null : pick(random, profile.companies);
+    const lead = concentrated && kind === "relevant" && random() < CONCENTRATED_EMPLOYER.share;
+    const company = lead ? CONCENTRATED_EMPLOYER.name : random() < 0.04 ? null : pick(random, profile.companies);
     const daysOld = Math.floor(random() ** 1.6 * (context.scarce ? 80 : 30)); // skewed towards recent ads
     const hasDate = random() > 0.03;
     const created = hasDate
@@ -391,7 +411,14 @@ export function generatePostings(context: MarketContext): GeneratedPosting[] {
 
     const pool = kind === "unrelated" ? GENERAL_SKILLS : skillPool;
     const picked = [...new Set(pool.filter(([, share]) => random() < share).map(([skill]) => skill))];
-    const skills = picked.length >= 2 ? picked : [...new Set([...picked, pool[0][0], pool[1][0]])];
+    const concrete = picked.length >= 2 ? picked : [...new Set([...picked, pool[0][0], pool[1][0]])];
+    // What the model reads: concrete skills, the lead employer's own tool, and now and then a vague name.
+    const skills = [
+      ...(lead ? [CONCENTRATED_EMPLOYER.skill] : []),
+      ...concrete,
+      ...(random() < 0.18 ? [pick(random, VAGUE_EXTRAS)] : []),
+      ...(random() < 0.12 ? [restatingSkillFor(context.role)] : []),
+    ];
 
     // So the "based on only N postings" note shows, scarce runs force a couple of disclosed salaries.
     const forcedPay = kind === "relevant" && forcedLeft > 0;
@@ -462,15 +489,87 @@ export function relevantPostings(generated: readonly GeneratedPosting[]): Genera
   return generated.filter((item) => item.analysis.relevant && !item.analysis.overseas);
 }
 
+// ---------- Skill filter (as analysis.filter_skills) ----------
+
+const VAGUE_SKILLS = new Set([
+  "ai", "artificial intelligence", "reporting", "reports", "analytics", "analysis", "cloud", "cloud computing",
+  "communication", "communication skills", "problem solving", "problem-solving", "teamwork", "team player",
+  "leadership", "stakeholder management", "attention to detail", "time management", "critical thinking",
+  "interpersonal skills", "multitasking", "computer skills", "technical skills", "documentation", "research",
+  "presentation skills", "collaboration", "adaptability", "self-motivated", "it", "technology", "programming",
+  "coding", "software", "data", "management",
+]);
+const SKILL_MODIFIERS = new Set([
+  "skills", "skill", "knowledge", "experience", "basic", "advanced", "strong", "good", "excellent",
+  "proficiency", "expertise", "domain", "industry", "work",
+]);
+const STOP_WORDS = new Set(["a", "an", "and", "the", "of", "for", "in", "with", "to", "on", "at", "&"]);
+const ROLE_SYNONYMS: Record<string, readonly string[]> = {
+  engineer: ["development", "developer", "programming", "coding", "engineering"],
+  developer: ["development", "engineer", "engineering", "programming", "coding"],
+};
+
+const tokens = (text: string): string[] => text.toLowerCase().split(/[^a-z0-9+#]+/).filter(Boolean);
+
+/** Same word up to its ending ("welder"~"welding"), or a plural. Short words must match exactly. */
+function sameWord(a: string, b: string): boolean {
+  if (a === b || a === `${b}s` || a === `${b}es` || b === `${a}s` || b === `${a}es`) return true;
+  return a.length >= 6 && b.length >= 6 && a.slice(0, 4) === b.slice(0, 4);
+}
+
+function roleWords(titles: readonly string[]): Set<string> {
+  const words = new Set(
+    titles.flatMap(tokens).filter((word) => !SENIORITY_WORDS.has(word) && !WORK_MODE_WORDS.has(word) && !STOP_WORDS.has(word)),
+  );
+  for (const word of [...words]) for (const synonym of ROLE_SYNONYMS[word] ?? []) words.add(synonym);
+  return words;
+}
+
+function restatesRole(skill: string, words: Set<string>): boolean {
+  const skillWords = tokens(skill).filter((word) => !STOP_WORDS.has(word) && !SKILL_MODIFIERS.has(word));
+  return skillWords.length > 0 && skillWords.every((word) => [...words].some((role) => sameWord(word, role)));
+}
+
+/**
+ * Keeps concrete skills only: drops vague names and names that restate the role, in place.
+ * Returns the dropped names, most common first (merge_analysis notes them).
+ */
+export function filterSkills(generated: readonly GeneratedPosting[], titlesSearched: readonly string[]): string[] {
+  const words = roleWords(titlesSearched);
+  const dropped = new Map<string, number>();
+  for (const { analysis } of generated) {
+    analysis.skills = analysis.skills.filter((skill) => {
+      const drop = VAGUE_SKILLS.has(skill.toLowerCase().trim()) || restatesRole(skill, words);
+      if (drop) dropped.set(skill, (dropped.get(skill) ?? 0) + 1);
+      return !drop;
+    });
+  }
+  return [...dropped.entries()].sort((a, b) => b[1] - a[1]).map(([name]) => name);
+}
+
+/** merge_analysis's skills note, when names were dropped. */
+export function skillsDroppedNote(dropped: readonly string[]): string | null {
+  if (dropped.length === 0) return null;
+  const shown = dropped.slice(0, 5).join(", ") + (dropped.length > 5 ? ", …" : "");
+  return `Skills: dropped ${dropped.length} vague or role-restating skill names (${shown})`;
+}
+
 // ---------- Batch analysis (parallel Send branches) ----------
 
 const BATCH_SIZE = 25;
+const LLM_SLOTS = 4; // MAX_LLM_CONCURRENCY: batches that run at once
+const MIN_BATCH = 5; // below this, a call's overhead outweighs the parallelism
 
-/** Balanced batches of at most BATCH_SIZE postings, in posting order, with mock durations. */
+/**
+ * Balanced batches of at most BATCH_SIZE postings, in posting order, with mock durations.
+ * Every wave of LLM_SLOTS is filled (53 postings → 4 batches of 13-14, not 3 of 17-18).
+ */
 export function buildBatches(generated: readonly GeneratedPosting[], seed: string): BatchResult[] {
   if (generated.length === 0) return [];
   const random = createRandom(`${seed}:batches`);
-  const count = Math.ceil(generated.length / BATCH_SIZE);
+  const byCap = Math.ceil(generated.length / BATCH_SIZE);
+  const waves = Math.ceil(byCap / LLM_SLOTS);
+  const count = Math.max(byCap, Math.min(waves * LLM_SLOTS, Math.ceil(generated.length / MIN_BATCH)));
   const base = Math.floor(generated.length / count);
   const extra = generated.length % count;
   const batches: BatchResult[] = [];
@@ -483,7 +582,7 @@ export function buildBatches(generated: readonly GeneratedPosting[], seed: strin
       index,
       count,
       size,
-      ms: 6200 + Math.floor(random() * 2400),
+      ms: 3600 + size * 120 + Math.floor(random() * 900),
       analysed_by_llm: postings.filter((item) => item.source === "llm").length,
       postings,
     });
@@ -510,6 +609,15 @@ export function batchErrors(batch: BatchResult): string[] {
           "kept as relevant, level from title, skills not read",
       ]
     : [];
+}
+
+/** "101 fetched → 92 unique → 74 after title filter → 74 analysed → 51 relevant (excluded: …)". */
+export function funnelLine(funnel: NonNullable<Stats["funnel"]>): string {
+  return (
+    `${funnel.fetched} fetched → ${funnel.unique} unique → ${funnel.after_title_filter} after title filter → ` +
+    `${funnel.analysed} analysed → ${funnel.relevant} relevant (excluded: ${funnel.excluded_overseas} overseas, ` +
+    `${funnel.excluded_not_relevant} not relevant)`
+  );
 }
 
 /** merge_analysis's note. */
@@ -637,9 +745,10 @@ function outlookRating(
   const limited = kept < LIMITED_POSTINGS || countryFallback;
   let basis: string;
   if (!limited) {
+    const spread = paySpread !== null ? `P75 is ${paySpread.toFixed(2)}x P25` : "no pay spread (too little pay data)";
     basis =
       `${total}/7 demand points: ${kept} postings, ${formatPercent(share7d)} posted in the last 7 days, ` +
-      `${distinctEmployers} employers, pay spread ${paySpread ?? "n/a"}`;
+      `${distinctEmployers} employers, ${spread}`;
   } else if (broadened || countryFallback) {
     rating = "Hard to fill";
     const where = countryFallback ? " (country-wide postings used as a proxy)" : "";
@@ -727,7 +836,13 @@ function payStats(kept: readonly GeneratedPosting[], context: MarketContext, evi
   };
 }
 
-/** Top skills (each once per posting) and how many postings had any skill read. */
+/** Employer key: case-insensitive name, or "(unknown)" when the posting names none. */
+const employerOf = (posting: Posting): string => posting.company?.trim().toLowerCase() || "(unknown)";
+
+/**
+ * Top skills (each once per posting), ranked by distinct employers, then postings, then name, so
+ * one employer's many ads can't make the top skill; and how many postings had any skill read.
+ */
 function skillStats(kept: readonly GeneratedPosting[], evidence: EvidenceRecorder): [SkillCount[], number] {
   const bySkill = new Map<string, string[]>();
   const withSkills: string[] = [];
@@ -736,14 +851,22 @@ function skillStats(kept: readonly GeneratedPosting[], evidence: EvidenceRecorde
     withSkills.push(posting.id);
     for (const skill of new Set(analysis.skills)) bySkill.set(skill, [...(bySkill.get(skill) ?? []), posting.id]);
   }
+  const employerById = new Map(kept.map(({ posting }) => [posting.id, employerOf(posting)]));
+  const employers = (ids: readonly string[]): number => new Set(ids.map((id) => employerById.get(id))).size;
   const ranked = [...bySkill.entries()]
-    .sort((a, b) => b[1].length - a[1].length || a[0].toLowerCase().localeCompare(b[0].toLowerCase()))
+    .sort(
+      (a, b) =>
+        employers(b[1]) - employers(a[1]) ||
+        b[1].length - a[1].length ||
+        a[0].toLowerCase().localeCompare(b[0].toLowerCase()),
+    )
     .slice(0, 10);
   const skills = ranked.map(([skill, ids], index) => {
     const count = evidence.count(`skills.${index}.count`, ids);
     return {
       skill,
       count,
+      employers: evidence.value(`skills.${index}.employers`, employers(ids), ids),
       share: evidence.value(`skills.${index}.share`, round4(count / kept.length), ids),
       posting_ids: ids,
     };
@@ -843,6 +966,24 @@ export interface FetchOutcome {
   fetchAttempts: number; // 1 = first search only, 3 = broadened twice
   countryFallback: boolean;
   postingsFetched: number; // raw, across attempts
+  postingsUnique: number; // after dedupe, across attempts
+}
+
+const CONCENTRATION_SHARE = 0.2;
+
+/** The top employer, if it posted more than 20% of the relevant postings. */
+function employerConcentration(
+  top: Stats["top_employers"],
+  relevant: number,
+  evidence: EvidenceRecorder,
+): EmployerConcentration | null {
+  const lead = top[0];
+  if (!lead || !relevant || lead.count / relevant <= CONCENTRATION_SHARE) return null;
+  return {
+    name: lead.name,
+    count: evidence.count("employer_concentration.count", lead.posting_ids),
+    share: evidence.value("employer_concentration.share", round4(lead.count / relevant), lead.posting_ids),
+  };
 }
 
 export function computeStats(generated: readonly GeneratedPosting[], context: MarketContext, fetch: FetchOutcome): Stats {
@@ -853,6 +994,7 @@ export function computeStats(generated: readonly GeneratedPosting[], context: Ma
   const unrelated = generated
     .filter((item) => !item.analysis.overseas && !item.analysis.relevant)
     .map((item) => item.posting.id);
+  const allIds = generated.map((item) => item.posting.id); // every kept posting is analysed
   const postings = kept.map((item) => item.posting);
   const relevant = evidence.count("postings_relevant", postings.map((posting) => posting.id));
 
@@ -941,6 +1083,16 @@ export function computeStats(generated: readonly GeneratedPosting[], context: Ma
     outlook,
     excluded_overseas: evidence.count("excluded_overseas", overseas),
     excluded_not_relevant: evidence.count("excluded_not_relevant", unrelated),
+    funnel: {
+      fetched: fetch.postingsFetched,
+      unique: fetch.postingsUnique,
+      after_title_filter: evidence.count("funnel.after_title_filter", allIds),
+      analysed: evidence.count("funnel.analysed", allIds),
+      relevant: evidence.count("funnel.relevant", postings.map((posting) => posting.id)),
+      excluded_overseas: evidence.count("funnel.excluded_overseas", overseas),
+      excluded_not_relevant: evidence.count("funnel.excluded_not_relevant", unrelated),
+    },
+    employer_concentration: employerConcentration(topEmployers, relevant, evidence),
     skills,
     postings_with_skills: withSkills,
     seniority: seniorityStats(kept, context.requestedSeniority, evidence),
@@ -983,7 +1135,7 @@ function factLevels(stats: Stats): Map<string, Confidence> {
   }
   facts.set("pay.disclosure_share", pay);
   stats.skills.slice(0, 5).forEach((skill, index) => {
-    facts.set(`skills.${index}.count`, factConfidence(stats, "skills", skill.count));
+    facts.set(`skills.${index}.count`, factConfidence(stats, "skills", skill.employers));
   });
   for (const key of [...facts.keys()]) if (!stats.evidence[key]?.length) facts.delete(key);
   return facts;
@@ -999,6 +1151,20 @@ function groundInsight(finding: string, keys: string[], stats: Stats, facts: Map
     evidence_keys: valid,
     confidence: lowest(valid.map((key) => facts.get(key) ?? "Low")),
     postings_behind: ids.size,
+  };
+}
+
+/** Written in code: one employer posted more than 20% of the relevant postings. */
+function concentrationInsight(stats: Stats): Insight | null {
+  const concentration = stats.employer_concentration;
+  if (!concentration) return null;
+  return {
+    finding:
+      `${concentration.name} posted ${concentration.count} of ${stats.postings_relevant} relevant postings ` +
+      `(${formatPercent(concentration.share)}), so counts lean on one employer`,
+    evidence_keys: ["employer_concentration.share"],
+    confidence: stats.confidence.demand,
+    postings_behind: concentration.count,
   };
 }
 
@@ -1025,8 +1191,9 @@ function draftFindings(stats: Stats, countryName: string): [finding: string, key
   const skills = stats.skills.slice(0, 3);
   const drafts: [string, string[]][] = [
     [
-      `${plural(stats.postings_relevant, "relevant posting")} were analysed; ${formatPercent(recency.share_7d)} ` +
-        `of dated postings appeared in the last 7 days (${recency.le_7d} postings).`,
+      `${stats.postings_relevant} of ${stats.funnel?.after_title_filter ?? stats.postings_relevant} postings ` +
+        `were relevant to the role; ${formatPercent(recency.share_7d)} of dated postings appeared in the last ` +
+        `7 days (${recency.le_7d} postings).`,
       ["postings_relevant", "recency.share_7d"],
     ],
   ];
@@ -1041,21 +1208,24 @@ function draftFindings(stats: Stats, countryName: string): [finding: string, key
   if (pay.median !== null && pay.p25 !== null && pay.p75 !== null) {
     drafts.push([
       `Disclosed pay centres on ${money(pay.median)} a year, with the middle half between ${money(pay.p25)} ` +
-        `and ${money(pay.p75)}${pay.note ? ` (${pay.note})` : ""}.`,
+        `and ${money(pay.p75)}${pay.spread !== null ? `; P75 is ${pay.spread.toFixed(2)}x P25` : ""}` +
+        `${pay.note ? ` (${pay.note})` : ""}.`,
       ["pay.median", "pay.p25"],
     ]);
   }
   if (skills.length >= 3) {
     drafts.push([
-      `${skills[0].skill} is asked for in ${skills[0].count} postings (${formatPercent(skills[0].share)}), ` +
-        `followed by ${skills[1].skill} (${skills[1].count}) and ${skills[2].skill} (${skills[2].count}).`,
+      `${skills[0].skill} is asked for in ${skills[0].count} postings from ` +
+        `${plural(skills[0].employers, "employer")}, followed by ${skills[1].skill} (${skills[1].count} postings) ` +
+        `and ${skills[2].skill} (${skills[2].count}).`,
       ["skills.0.count", "skills.1.count", "skills.2.count"],
     ]);
   }
   drafts.push(
     stats.excluded_overseas
       ? [
-          `${stats.excluded_overseas} postings were for jobs outside ${countryName} and were excluded.`,
+          `${plural(stats.excluded_overseas, "posting")} ${stats.excluded_overseas === 1 ? "was a job" : "were for jobs"} ` +
+            `outside ${countryName} and ${stats.excluded_overseas === 1 ? "was" : "were"} excluded.`,
           ["excluded_overseas"],
         ]
       : [
@@ -1075,14 +1245,26 @@ export function buildBrief(context: MarketContext, stats: Stats, runNotes: Brief
     .map(([finding, keys]) => groundInsight(finding, keys, stats, facts))
     .filter((insight): insight is Insight => insight !== null)
     .slice(0, 5);
-  const seniority = seniorityInsight(stats);
-  if (seniority) insights.push(seniority);
+  for (const extra of [concentrationInsight(stats), seniorityInsight(stats)]) {
+    if (extra) insights.push(extra);
+  }
 
   const skills = stats.skills.slice(0, 3);
   const payClause =
     pay.median !== null
       ? `Where pay is disclosed (${plural(pay.used_count, "usable salary", "usable salaries")}), the median is ${money(pay.median)} a year.`
       : "Too few postings disclose pay to give a range.";
+  if (stats.postings_relevant === 0) {
+    return {
+      role: context.role,
+      location: context.location,
+      summary: `No job postings could be fetched for ${context.role} in ${context.location}, so there is no market data to report.`,
+      insights: [],
+      recommendations: { job_title: context.role, salary_band: NO_BAND, lead_skills: [] },
+      hiring_outlook: { rating: stats.outlook.rating, reason: stats.outlook.basis },
+      run_notes: runNotes,
+    };
+  }
   const demandClause =
     stats.outlook.limited_data && runNotes.fetch_attempts > 1
       ? `Postings for ${context.role} in ${context.location} are scarce: even after broadening, only ${stats.postings_relevant} relevant postings were found.`
