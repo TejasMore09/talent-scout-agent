@@ -82,3 +82,37 @@ def test_pause_restart_resume_on_postgres(real_database: None, monkeypatch: pyte
                 await delete_run(run_id)
 
     run_on_selector_loop(scenario)
+
+
+def test_plan_review_survives_a_restart_on_postgres(real_database: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    make_service(monkeypatch, [CLEAR])
+    run_id = ""
+
+    async def scenario() -> None:
+        nonlocal run_id
+        try:
+            first_app = create_app(default_backend)
+            async with (first_app.router.lifespan_context(first_app),
+                        httpx.AsyncClient(transport=httpx.ASGITransport(app=first_app),
+                                          base_url="http://test") as client):
+                body = {"request": "Software Engineer, Austin", "review_plan": True}
+                run_id = (await client.post("/runs", json=body)).json()["run_id"]
+                paused = sse((await client.get(f"/runs/{run_id}/stream")).text)
+                assert paused[-1]["data"]["data"]["kind"] == "plan_review"
+
+            second_app = create_app(default_backend)   # the restart
+            async with (second_app.router.lifespan_context(second_app),
+                        httpx.AsyncClient(transport=httpx.ASGITransport(app=second_app),
+                                          base_url="http://test") as client):
+                record = (await client.get(f"/runs/{run_id}")).json()["run"]
+                assert record["review_plan"] is True and record["pending_plan"]["location"] == "Austin"
+                decision = {"plan": {"action": "edit", "titles": ["Backend Engineer"]}}
+                assert (await client.post(f"/runs/{run_id}/resume", json=decision)).status_code == 200
+                done = sse((await client.get(f"/runs/{run_id}/stream")).text)
+                assert done[0]["data"]["data"]["node"] == "review_plan" and done[-1]["event"] == "done"
+                assert (await client.get(f"/runs/{run_id}")).json()["plan"]["title_variants"] == ["Backend Engineer"]
+        finally:
+            if run_id:
+                await delete_run(run_id)
+
+    run_on_selector_loop(scenario)

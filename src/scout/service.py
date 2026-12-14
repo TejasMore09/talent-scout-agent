@@ -6,7 +6,7 @@ A run's life:   pending -> running -> awaiting_input -> pending -> running -> co
 `stream_run` decides what to feed the graph from the run's status, so nothing but the
 RunRecord and the checkpointer needs to be stored between HTTP requests:
 - pending, no answers  -> the initial state (a fresh run)
-- pending, with answers -> Command(resume=answers) (answering the clarifying questions)
+- pending, with answers -> Command(resume=answers) (the clarifying answers, or the plan decision)
 - running              -> None: continue from the last checkpoint (the stream had dropped)
 """
 
@@ -34,6 +34,7 @@ PROGRESS_LABELS: dict[str, str] = {
     "understand_request": "Request understood",
     "clarify": "Answers recorded",
     "plan_search": "Search planned",
+    "review_plan": "Search plan reviewed",
     "fetch_agent": "Choosing searches",
     "tools": "Postings fetched",
     "collect_postings": "Postings merged",
@@ -57,9 +58,11 @@ class RunRecord(BaseModel):
     request_text: str
     country: str | None = None
     currency: str | None = None
+    review_plan: bool = False                            # opt-in: pause after planning for approval/edits
     status: RunStatus = "pending"
     questions: list[str] = Field(default_factory=list)  # open questions while awaiting_input
-    pending_answers: list[str] | None = None             # answers waiting to be fed to the graph
+    pending_plan: dict[str, Any] | None = None           # the plan awaiting review while awaiting_input
+    pending_answers: list[str] | dict[str, Any] | None = None  # answers / plan decision to feed the graph
     error: str | None = None
     client_key: str | None = None                        # hashed client IP, for the rate limit (never shown)
     created_at: datetime = Field(default_factory=_now)
@@ -99,6 +102,12 @@ class RunNotFound(ServiceError):
 
 class InvalidRunState(ServiceError):
     code = "invalid_run_state"
+
+
+class InvalidResume(ServiceError):
+    """The resume body does not match the pause: answers for questions, a plan decision for a plan."""
+
+    code = "invalid_resume"
 
 
 class BriefNotReady(ServiceError):
@@ -197,7 +206,7 @@ class ScoutService:
     # --- commands -----------------------------------------------------------------
 
     async def start_run(self, request_text: str, country: str | None = None, currency: str | None = None,
-                        client_key: str | None = None) -> RunRecord:
+                        client_key: str | None = None, review_plan: bool = False) -> RunRecord:
         """Register a new run. Nothing executes until stream_run is called."""
         text = request_text.strip()
         if not text:
@@ -208,16 +217,28 @@ class ScoutService:
             country=country.lower().strip() if country else None,
             currency=currency.upper().strip() if currency else None,
             client_key=client_key,
+            review_plan=review_plan,
         )
         await self._store.save(record)
         return record
 
-    async def resume_run(self, run_id: str, answers: list[str]) -> RunRecord:
-        """Store the answers to the open questions; the next stream_run feeds them to the graph."""
+    async def resume_run(self, run_id: str, answers: list[str] | None = None,
+                         plan_decision: dict[str, Any] | None = None) -> RunRecord:
+        """Store the user's reply to the open pause; the next stream_run feeds it to the graph.
+        A clarifying pause takes `answers`; a plan review takes `plan_decision` (approve or edit)."""
         record = await self._require(run_id)
         if record.status != "awaiting_input":
             raise InvalidRunState(f"Run {run_id} is '{record.status}', not waiting for answers.")
-        return await self._update(record, status="pending", pending_answers=answers, questions=[])
+        reply: list[str] | dict[str, Any]
+        if record.pending_plan is not None:
+            if plan_decision is None:
+                raise InvalidResume("This run is waiting for the search plan to be approved or edited.")
+            reply = plan_decision
+        else:
+            if answers is None:
+                raise InvalidResume("This run is waiting for answers to its questions.")
+            reply = answers
+        return await self._update(record, status="pending", pending_answers=reply, questions=[], pending_plan=None)
 
     # --- queries ------------------------------------------------------------------
 
@@ -261,7 +282,8 @@ class ScoutService:
                 for node, update in chunk.items():
                     if node == "__interrupt__":
                         payload = update[0].value
-                        await self._update(record, status="awaiting_input", questions=payload["questions"])
+                        await self._update(record, status="awaiting_input", questions=payload.get("questions", []),
+                                           pending_plan=payload.get("plan"))
                         yield self._event(run_id, "interrupt", **payload)
                         return
                     yield self._progress(run_id, node, update)
@@ -285,7 +307,7 @@ class ScoutService:
 
     def _next_input(self, record: RunRecord) -> Any:
         if record.status == "pending" and record.pending_answers is None:
-            return initial_state(record.request_text, record.country, record.currency)
+            return initial_state(record.request_text, record.country, record.currency, record.review_plan)
         if record.status == "pending":
             return Command(resume=record.pending_answers)
         if record.status == "running":

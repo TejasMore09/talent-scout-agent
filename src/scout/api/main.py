@@ -31,7 +31,7 @@ from scout.service import InMemoryRunStore, RunStore, ScoutService, ServiceError
 logger = logging.getLogger("scout.api")
 
 # HTTP status for each typed service error (the code itself goes in the body).
-STATUS_FOR_CODE = {"run_not_found": 404, "invalid_run_state": 409, "brief_not_ready": 409}
+STATUS_FOR_CODE = {"run_not_found": 404, "invalid_run_state": 409, "brief_not_ready": 409, "invalid_resume": 422}
 
 
 @dataclass

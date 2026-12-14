@@ -46,7 +46,8 @@ async def create_run(body: CreateRunIn, request: Request) -> RunOut:
     since = datetime.now(UTC) - timedelta(seconds=settings.rate_limit_window_seconds)
     if await app.store.count_recent(key, since) >= settings.rate_limit_runs:
         raise RateLimited(settings.rate_limit_window_seconds)
-    record = await app.service.start_run(body.request, body.country, body.currency, client_key=key)
+    record = await app.service.start_run(body.request, body.country, body.currency, client_key=key,
+                                         review_plan=body.review_plan)
     return RunOut.of(record)
 
 
@@ -65,7 +66,7 @@ async def get_run(run_id: str, request: Request) -> JSONResponse:
 
 @router.post("/runs/{run_id}/resume", response_model=RunOut)
 async def resume_run(run_id: str, body: ResumeIn, request: Request) -> RunOut:
-    return RunOut.of(await request.app.state.service.resume_run(run_id, body.clipped()))
+    return RunOut.of(await request.app.state.service.resume_run(run_id, body.clipped(), body.plan_decision()))
 
 
 @router.get("/runs/{run_id}/stream", response_model=None)

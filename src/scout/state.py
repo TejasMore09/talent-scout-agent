@@ -361,7 +361,8 @@ class AgentState(TypedDict):
     clarify_rounds: int                                     # pauses so far (max 2)
     qa_log: Annotated[list[dict[str, str]], operator.add]   # {"question", "answer"} pairs, appended
     assumptions: Annotated[list[str], operator.add]         # assumptions we made, shown in run notes
-    plan: SearchPlan | None                                 # the search plan
+    review_plan: bool                                       # opt-in: pause after planning so the user approves/edits
+    plan: SearchPlan | None                                 # the search plan (after the user's edits, if reviewed)
     messages: Annotated[list[Any], add_messages]            # fetch agent's tool conversation, cleared per attempt
     search_titles: list[str]                                # titles to search in the current fetch attempt
     postings: list[Posting]                                 # KEPT postings: deduped + passed the title filter
@@ -381,7 +382,8 @@ class AgentState(TypedDict):
     run_notes: Annotated[list[str], operator.add]           # human-readable notes about the run
 
 
-def initial_state(raw_text: str, country: str | None = None, currency: str | None = None) -> AgentState:
+def initial_state(raw_text: str, country: str | None = None, currency: str | None = None,
+                  review_plan: bool = False) -> AgentState:
     """A complete starting state: only the request is set, everything else is empty."""
     return {
         "request": HiringRequest(raw_text=raw_text, country=country, currency=currency),
@@ -389,6 +391,7 @@ def initial_state(raw_text: str, country: str | None = None, currency: str | Non
         "clarify_rounds": 0,
         "qa_log": [],
         "assumptions": [],
+        "review_plan": review_plan,
         "plan": None,
         "messages": [],
         "search_titles": [],

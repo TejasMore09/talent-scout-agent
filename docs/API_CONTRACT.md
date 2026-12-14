@@ -24,7 +24,7 @@ POST /runs ──► pending ──GET /stream──► running ──► comple
 |---|---|---|
 | `pending` | Created or answered, not executing yet | Open `GET /runs/{id}/stream` |
 | `running` | The graph is executing | Keep reading the stream. If the stream dropped, open it again to continue from the last checkpoint. |
-| `awaiting_input` | Paused on clarifying questions | Show the question card, then `POST /runs/{id}/resume` |
+| `awaiting_input` | Paused: on clarifying questions (`questions` is set) or, if the run asked for it, on the search plan (`pending_plan` is set) | Show the question card or the plan card, then `POST /runs/{id}/resume` |
 | `completed` | Finished | `GET /runs/{id}` for the full result |
 | `failed` | A step failed | Show `run.error` |
 
@@ -33,9 +33,11 @@ POST /runs ──► pending ──GET /stream──► running ──► comple
 ### `POST /runs`: start a run
 Request:
 ```json
-{ "request": "Data Analyst, Bangalore", "country": "in", "currency": "INR" }
+{ "request": "Data Analyst, Bangalore", "country": "in", "currency": "INR", "review_plan": false }
 ```
-`country` (two-letter Adzuna code) and `currency` (ISO code) are optional.
+`country` (two-letter Adzuna code), `currency` (ISO code) and `review_plan` are optional. `review_plan: true`
+(default `false`) adds a second pause after planning: the user approves or edits the search plan before
+anything is fetched. Without it the flow is unchanged.
 
 Response `201`: a `RunRecord`
 ```json
@@ -44,8 +46,10 @@ Response `201`: a `RunRecord`
   "request_text": "Data Analyst, Bangalore",
   "country": "in",
   "currency": "INR",
+  "review_plan": false,
   "status": "pending",
   "questions": [],
+  "pending_plan": null,
   "error": null,
   "created_at": "2026-12-14T09:30:12.481Z",
   "updated_at": "2026-12-14T09:30:12.481Z"
@@ -84,7 +88,7 @@ retry: 3000
 | `type` | `data` | When |
 |---|---|---|
 | `progress` | `{ "node": string, "label": string, "ms": number, "detail": string \| null }` | After each step finishes. `detail` is the step's main run note, e.g. "Attempt 1: 4 title(s), 101 fetched → 92 unique → 74 kept (18 unrelated titles dropped)" |
-| `interrupt` | `{ "questions": string[] (1–3), "round": 1 \| 2 }` | The agent needs answers; the status is now `awaiting_input` |
+| `interrupt` | Clarifying pause: `{ "kind": "questions", "questions": string[] (1–3), "round": 1 \| 2 }`. Plan review (only with `review_plan`): `{ "kind": "plan_review", "plan": PlanForReview }` | The agent needs input; the status is now `awaiting_input` |
 | `brief` | `{ "brief": MarketBrief }` | The brief is ready (from Phase 4), just before `done` |
 | `done` | `{ "summary": RunSummary }` | The run completed |
 | `error` | `{ "code": string, "message": string }` | The run failed, or can't be streamed in its current state |
@@ -96,6 +100,7 @@ Progress `node` values, in the usual order (`label` is the human-readable text):
 | `understand_request` | Request understood (one LLM call parses the request and judges clarity; runs again after each round of answers) | 5 |
 | `clarify` | Answers recorded | 1 |
 | `plan_search` | Search planned | 1 |
+| `review_plan` | Search plan reviewed (only with `review_plan`; the first event after the plan is approved or edited) | 8 |
 | `fetch_agent` | Choosing searches (the model picks titles and pages; runs again after each tool round) | 2 |
 | `tools` | Postings fetched (ToolNode runs the searches concurrently) | 2 |
 | `collect_postings` | Postings merged (dedupe, title filter, pay counts) | 2 |
@@ -132,13 +137,30 @@ event: interrupt  data: {"type":"interrupt","data":{"round":1,"questions":[
                     "All of Texas, or a specific city (e.g., Austin, Dallas, Houston)?"]},…}
 ```
 
-### `POST /runs/{run_id}/resume`: answer the clarifying questions
+`PlanForReview` (the `plan` of a plan review pause, also in the run record's `pending_plan` while waiting):
+```json
+{ "titles": ["Data Analyst", "Business Analyst"], "location": "Bangalore", "country": "in",
+  "max_days_old": 30, "target_postings": 100 }
+```
+
+### `POST /runs/{run_id}/resume`: answer the clarifying questions, or decide on the plan
 Request: one answer per question, in order. An empty string means "no answer"; the agent then asks once more, or proceeds with stated assumptions.
 ```json
 { "answers": ["Software engineer", "Austin"] }
 ```
 Response `200`: a `RunRecord` with `status: "pending"`. Then open `GET /runs/{run_id}/stream` again; it is the same run on the same thread, fed `Command(resume=answers)`. This works after a server restart too: the checkpoint and the run record are in Postgres.
-Errors: `404 run_not_found`; `409 invalid_run_state` if the run is not `awaiting_input`; `422 validation_error` for more than 3 answers.
+At a plan review pause, send `plan` instead of `answers`:
+```json
+{ "plan": { "action": "approve" } }
+{ "plan": { "action": "edit", "titles": ["Backend Engineer", "Platform Engineer"], "location": "Dallas" } }
+```
+`titles` (at most 5, each at most 80 characters) and `location` (at most 100) are optional on an edit; whichever
+is left out or empty keeps the plan's value. The country is not editable. Code cleans the edit again (trims,
+drops empty and duplicate titles) and records the decision in the run notes and `qa_log`.
+
+Errors: `404 run_not_found`; `409 invalid_run_state` if the run is not `awaiting_input`; `422 invalid_resume` if
+the body does not fit the pause (`answers` sent to a plan review, or `plan` to clarifying questions);
+`422 validation_error` for more than 3 answers, more than 5 titles, or a title or location that is too long.
 
 ### `GET /runs/{run_id}`: run detail
 Response `200`:
@@ -355,6 +377,7 @@ Every non-2xx response has this shape:
 | `validation_error` | 422 | The request body doesn't match the schema |
 | `invalid_run_state` | 409 (422 for an empty request) | The action isn't allowed in the run's current status |
 | `run_not_found` | 404 | Unknown `run_id` |
+| `invalid_resume` | 422 | The resume body does not match the pause (answers vs plan decision) |
 | `brief_not_ready` | 409 | The run has no brief yet (still running, paused or failed) |
 | `payload_too_large` | 413 | The request body is over 16 KB |
 | `rate_limited` | 429 | Over 10 new runs from this IP in 10 minutes. Header `Retry-After: 600` (seconds) |

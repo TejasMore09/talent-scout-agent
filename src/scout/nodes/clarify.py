@@ -33,7 +33,7 @@ async def clarify(state: AgentState) -> dict[str, Any]:
     questions = clarity.questions if clarity else []
     round_number = state["clarify_rounds"] + 1
 
-    raw_answers = interrupt({"questions": questions, "round": round_number})  # pauses here
+    raw_answers = interrupt({"kind": "questions", "questions": questions, "round": round_number})  # pauses here
 
     answers = normalise_answers(raw_answers, len(questions))
     return {

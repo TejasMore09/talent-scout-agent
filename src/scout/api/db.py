@@ -46,10 +46,12 @@ def make_checkpointer(pool: DictPool) -> AsyncPostgresSaver:
 
 
 async def migrate(pool: DictPool) -> None:
-    """Create the runs and run_events tables if missing (plain SQL, idempotent)."""
-    sql = resources.files("scout.api").joinpath("migrations/001_runs.sql").read_text(encoding="utf-8")
+    """Create or extend the run tables: every migrations/*.sql file in name order (plain SQL, idempotent)."""
+    folder = resources.files("scout.api").joinpath("migrations")
+    files = sorted((f for f in folder.iterdir() if f.name.endswith(".sql")), key=lambda f: f.name)
     async with pool.connection() as conn:
-        await conn.execute(sql)
+        for file in files:
+            await conn.execute(file.read_text(encoding="utf-8"))
 
 
 async def ping(pool: DictPool) -> None:
@@ -72,17 +74,18 @@ class PostgresRunStore:
         async with self._pool.connection() as conn:
             await conn.execute(
                 """
-                INSERT INTO runs (run_id, request_text, country, currency, status, questions, pending_answers,
-                                  error, client_key, created_at, updated_at)
-                VALUES (%(run_id)s, %(request_text)s, %(country)s, %(currency)s, %(status)s, %(questions)s,
-                        %(pending_answers)s, %(error)s, %(client_key)s, %(created_at)s, %(updated_at)s)
+                INSERT INTO runs (run_id, request_text, country, currency, review_plan, status, questions,
+                                  pending_plan, pending_answers, error, client_key, created_at, updated_at)
+                VALUES (%(run_id)s, %(request_text)s, %(country)s, %(currency)s, %(review_plan)s, %(status)s,
+                        %(questions)s, %(pending_plan)s, %(pending_answers)s, %(error)s, %(client_key)s,
+                        %(created_at)s, %(updated_at)s)
                 ON CONFLICT (run_id) DO UPDATE SET
-                    status = EXCLUDED.status, questions = EXCLUDED.questions,
+                    status = EXCLUDED.status, questions = EXCLUDED.questions, pending_plan = EXCLUDED.pending_plan,
                     pending_answers = EXCLUDED.pending_answers, error = EXCLUDED.error,
                     updated_at = EXCLUDED.updated_at
                 """,
                 {**record.model_dump(), "questions": _json(record.questions),
-                 "pending_answers": _json(record.pending_answers)},
+                 "pending_plan": _json(record.pending_plan), "pending_answers": _json(record.pending_answers)},
             )
 
     async def get(self, run_id: str) -> RunRecord | None:
@@ -162,7 +165,8 @@ class PostgresRunStore:
 def _record(row: dict[str, Any]) -> RunRecord:
     return RunRecord(
         run_id=row["run_id"], request_text=row["request_text"], country=row["country"],
-        currency=row["currency"], status=row["status"], questions=row["questions"] or [],
-        pending_answers=row["pending_answers"], error=row["error"], client_key=row["client_key"],
+        currency=row["currency"], review_plan=row["review_plan"], status=row["status"],
+        questions=row["questions"] or [], pending_plan=row["pending_plan"], pending_answers=row["pending_answers"],
+        error=row["error"], client_key=row["client_key"],
         created_at=row["created_at"], updated_at=row["updated_at"],
     )

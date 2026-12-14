@@ -1,4 +1,4 @@
-"""The eval set: 12 requests, each with the checks it must pass.
+"""The eval set: 13 requests, each with the checks it must pass.
 
 Every case also runs the common checks (no crash, every number in the brief's prose traced to the
 computed stats, every evidence id a real posting, one consistent postings funnel, under 60 s).
@@ -28,6 +28,8 @@ class Case:
     answers: list[list[str]] = field(default_factory=list)   # replies to each clarifying round, in order
     country: str | None = None
     currency: str | None = None
+    review_plan: bool = False                         # pause for plan review (opt-in)
+    plan_decision: dict[str, Any] | None = None       # the reply at that pause (default: approve)
     checks: dict[str, Check] = field(default_factory=dict)
 
 
@@ -136,6 +138,21 @@ def role_is(expected: str) -> Check:
     return check
 
 
+def plan_reviewed_once(run: CaseRun) -> CheckResult:
+    return len(run.plan_reviews) == 1, f"{len(run.plan_reviews)} plan review(s)"
+
+
+def searched_titles_are(titles: list[str]) -> Check:
+    """The plan and the first fetch attempt use exactly the user's edited titles."""
+    def check(run: CaseRun) -> CheckResult:
+        planned = plan(run).get("title_variants")
+        first = (run.state.get("fetch_log") or [{}])[0]
+        searched = sorted(first.get("titles", []))
+        ok = planned == titles and searched == sorted(titles)
+        return ok, f"plan {planned}, first attempt searched {searched}"
+    return check
+
+
 def has_postings(run: CaseRun) -> CheckResult:
     s = stats(run)
     count = s.postings_relevant if s else 0
@@ -240,4 +257,9 @@ CASES: list[Case] = [
          checks={"Australia searched": country_is("au"), "pay in AUD": pay_in("AUD")}),
     Case("12", "Role and place missing, then answered", "Hiring someone", answers=[["Data Engineer", "Hyderabad"]],
          checks={"asks once": pauses(1), "uses the answers": role_is("Data Engineer")}),
+    Case("13", "Plan review, titles edited", "Data Analyst, Bangalore", review_plan=True,
+         plan_decision={"action": "edit", "titles": ["Data Analyst", "Business Analyst"]},
+         checks={"no clarifying pause": pauses(0), "pauses for the plan once": plan_reviewed_once,
+                 "searches the edited titles": searched_titles_are(["Data Analyst", "Business Analyst"]),
+                 "finds postings": has_postings}),
 ]

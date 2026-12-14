@@ -3,7 +3,8 @@
 Shape:
 
     START -> understand_request --[route_clarity]--> clarify (interrupt) -> understand_request
-                                \\--> plan_search -> fetch_agent
+                                \\--> plan_search --[route_plan_review]--> review_plan (interrupt) -> fetch_agent
+                                                              \\--> fetch_agent   (default: no review)
     fetch_agent --[route_tools]--> tools (ToolNode) --[route_after_tools]--> fetch_agent
                              \\--> collect_postings <-----(target reached)----/
     collect_postings --[route_enough]--> broaden -> fetch_agent
@@ -41,6 +42,7 @@ from scout.nodes.collect import collect_postings
 from scout.nodes.fetch_agent import fetch_agent, fetched_this_attempt, run_tools, tool_rounds
 from scout.nodes.plan import plan_search
 from scout.nodes.render import render
+from scout.nodes.review import review_plan
 from scout.nodes.stats import compute_stats
 from scout.nodes.understand import understand_request
 from scout.state import CHECKPOINT_TYPES, AgentState
@@ -55,6 +57,16 @@ def route_clarity(state: AgentState) -> Literal["clarify", "plan_search"]:
     if needs_answers and state["clarify_rounds"] < MAX_CLARIFY_ROUNDS:
         return "clarify"
     return "plan_search"
+
+
+def route_plan_review(state: AgentState) -> Literal["review_plan", "fetch_agent"]:
+    """Pause for the user to approve or edit the plan only if they asked to (opt-in, default off), and
+    only if there is a country to search: a plan for an unsupported country has nothing to approve."""
+    plan = state["plan"]
+    searchable = plan is not None and plan.country_code in get_settings().adzuna_countries
+    if state.get("review_plan", False) and searchable:
+        return "review_plan"
+    return "fetch_agent"
 
 
 def route_tools(state: AgentState) -> Literal["tools", "collect_postings"]:
@@ -100,6 +112,7 @@ def build_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
     builder.add_node("understand_request", understand_request)
     builder.add_node("clarify", clarify)
     builder.add_node("plan_search", plan_search)
+    builder.add_node("review_plan", review_plan)
     builder.add_node("fetch_agent", fetch_agent)
     builder.add_node("tools", run_tools)
     builder.add_node("collect_postings", collect_postings)
@@ -113,7 +126,8 @@ def build_graph(checkpointer: BaseCheckpointSaver) -> CompiledStateGraph:
     builder.add_edge(START, "understand_request")
     builder.add_conditional_edges("understand_request", route_clarity, ["clarify", "plan_search"])
     builder.add_edge("clarify", "understand_request")
-    builder.add_edge("plan_search", "fetch_agent")
+    builder.add_conditional_edges("plan_search", route_plan_review, ["review_plan", "fetch_agent"])
+    builder.add_edge("review_plan", "fetch_agent")
     builder.add_conditional_edges("fetch_agent", route_tools, ["tools", "collect_postings"])
     builder.add_conditional_edges("tools", route_after_tools, ["fetch_agent", "collect_postings"])
     builder.add_conditional_edges("collect_postings", route_enough, ["broaden", "analyse_batch", "merge_analysis"])

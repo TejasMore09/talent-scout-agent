@@ -39,7 +39,7 @@ def check_case(case: Case, run: CaseRun) -> dict[str, Any]:
     return {
         "id": case.id, "name": case.name, "request": case.request, "answers": case.answers,
         "currency": case.currency, "status": run.status, "seconds": round(run.seconds, 1),
-        "rounds": run.rounds, "checks": checks, "errors": errors,
+        "rounds": run.rounds, "plan_reviews": run.plan_reviews, "checks": checks, "errors": errors,
         "llm_trouble": any(t in e for e in errors for t in LLM_TROUBLE),
         "rating": (brief.get("hiring_outlook") or {}).get("rating"), "summary": brief.get("summary"),
         "ran_at": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -49,7 +49,8 @@ def check_case(case: Case, run: CaseRun) -> dict[str, Any]:
 async def run_selected(cases: list[Case]) -> None:
     RUNS_DIR.mkdir(exist_ok=True)
     for case in cases:
-        run = await run_case(case.request, case.answers, case.country, case.currency)
+        run = await run_case(case.request, case.answers, case.country, case.currency,
+                             review_plan=case.review_plan, plan_decision=case.plan_decision)
         result = check_case(case, run)
         (RUNS_DIR / f"{case.id}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
         (RUNS_DIR / f"{case.id}.md").write_text(run.markdown or "(no brief)\n", encoding="utf-8")

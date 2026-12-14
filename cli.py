@@ -35,6 +35,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("request", help='Hiring request, e.g. "Data Analyst, Bangalore"')
     parser.add_argument("--country", help="Two-letter Adzuna country code, e.g. in, us, gb")
     parser.add_argument("--currency", help="Currency for pay, e.g. INR, USD")
+    parser.add_argument("--review-plan", action="store_true",
+                        help="Pause after planning to approve or edit the search plan")
     return parser.parse_args(argv)
 
 
@@ -50,6 +52,26 @@ def ask(questions: list[str], round_number: int) -> list[str]:
             answer = ""
         answers.append(answer)
     return answers
+
+
+def read_line(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
+def review(plan: dict[str, Any]) -> dict[str, Any]:
+    """Show the search plan; Enter approves it, or type new titles and/or a new location."""
+    print("\nSearch plan (press Enter to keep a line as it is):")
+    print(f"  Titles:   {', '.join(plan['titles'])}")
+    print(f"  Location: {plan['location'] or '(anywhere)'} ({plan['country']}), "
+          f"last {plan['max_days_old']} days, target {plan['target_postings']} postings")
+    titles = read_line("  New titles, comma-separated > ")
+    location = read_line("  New location > ")
+    if not titles and not location:
+        return {"action": "approve"}
+    return {"action": "edit", "titles": [t for t in titles.split(",") if t.strip()], "location": location or None}
 
 
 def print_event(event: RunEvent) -> None:
@@ -92,10 +114,10 @@ def salary_text(posting: dict[str, Any]) -> str:
     return f"{posting.get('salary_min')}-{posting.get('salary_max')} ({label})"
 
 
-async def run(request_text: str, country: str | None, currency: str | None) -> int:
+async def run(request_text: str, country: str | None, currency: str | None, review_plan: bool = False) -> int:
     service = ScoutService(build_graph(default_checkpointer()), InMemoryRunStore())
     start = time.perf_counter()
-    record = await service.start_run(request_text, country, currency)
+    record = await service.start_run(request_text, country, currency, review_plan=review_plan)
     print(f"run_id: {record.run_id}")
 
     while True:
@@ -106,8 +128,11 @@ async def run(request_text: str, country: str | None, currency: str | None) -> i
                 pause = event
         if pause is None:
             break
-        answers = ask(pause.data["questions"], pause.data["round"])
-        await service.resume_run(record.run_id, answers)  # same run_id = same thread_id
+        if pause.data.get("kind") == "plan_review":
+            await service.resume_run(record.run_id, plan_decision=review(pause.data["plan"]))
+        else:
+            answers = ask(pause.data["questions"], pause.data["round"])
+            await service.resume_run(record.run_id, answers)  # same run_id = same thread_id
 
     detail = await service.get_run(record.run_id)
     print_result(detail.state, time.perf_counter() - start)
@@ -133,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # notes contain "→"; don't crash on a cp1252 pipe
         sys.stdout.reconfigure(errors="replace")
     try:
-        return asyncio.run(run(args.request, args.country, args.currency))
+        return asyncio.run(run(args.request, args.country, args.currency, args.review_plan))
     except ServiceError as exc:
         print(f"Error ({exc.code}): {exc.message}")
         return 1

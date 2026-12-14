@@ -18,6 +18,7 @@ class CaseRun:
     status: str = "not_started"                                # completed | failed | awaiting_input | error
     seconds: float = 0.0                                       # agent wall-clock time, pauses excluded
     rounds: list[list[str]] = field(default_factory=list)      # questions asked, per pause
+    plan_reviews: list[dict[str, Any]] = field(default_factory=list)  # plans shown at a plan review pause
     events: list[RunEvent] = field(default_factory=list)
     state: dict[str, Any] = field(default_factory=dict)        # final graph state (JSON-ready)
     summary: dict[str, Any] = field(default_factory=dict)      # RunDetail.summary
@@ -26,13 +27,15 @@ class CaseRun:
 
 
 async def run_case(request: str, answers: list[list[str]] | None = None, country: str | None = None,
-                   currency: str | None = None, service: ScoutService | None = None) -> CaseRun:
-    """Run `request`; the i-th pause is answered with answers[i] (or blanks once the script runs out)."""
+                   currency: str | None = None, service: ScoutService | None = None,
+                   review_plan: bool = False, plan_decision: dict[str, Any] | None = None) -> CaseRun:
+    """Run `request`; the i-th clarifying pause is answered with answers[i] (or blanks once the script
+    runs out). With `review_plan`, the plan pause gets `plan_decision` (default: approve)."""
     service = service or ScoutService(build_graph(default_checkpointer()), InMemoryRunStore())
     scripted = list(answers or [])
     result = CaseRun(request=request)
     try:
-        record = await service.start_run(request, country, currency)
+        record = await service.start_run(request, country, currency, review_plan=review_plan)
         while True:
             started = time.perf_counter()
             pause: RunEvent | None = None
@@ -43,6 +46,10 @@ async def run_case(request: str, answers: list[list[str]] | None = None, country
             result.seconds += time.perf_counter() - started
             if pause is None:
                 break
+            if pause.data.get("kind") == "plan_review":
+                result.plan_reviews.append(pause.data["plan"])
+                await service.resume_run(record.run_id, plan_decision=plan_decision or {"action": "approve"})
+                continue
             questions = pause.data["questions"]
             result.rounds.append(questions)
             reply = scripted.pop(0) if scripted else [""] * len(questions)
