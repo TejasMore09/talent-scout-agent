@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { ChevronLeft, FileDown, FileJson, Loader2 } from "lucide-react";
+import { ChevronLeft, FileDown, FileJson, Globe, Loader2 } from "lucide-react";
 
 import { LimitedDataBadge, OutlookBadge, RunStatusBadge } from "@/components/run/status-badges";
 import { Button } from "@/components/ui/button";
@@ -9,8 +9,6 @@ import type { RunDetail } from "@/lib/api/types";
 import { exportFileStem } from "@/lib/brief-export";
 import { formatDateTime } from "@/lib/format";
 import { useDownloadBrief, type BriefFormat } from "@/lib/queries";
-
-const PROXY_LABEL = /\s*\([^)]*postings used as a proxy\)$/;
 
 const DOWNLOADS: readonly { format: BriefFormat; label: string; icon: typeof FileJson }[] = [
   { format: "json", label: "Download JSON", icon: FileJson },
@@ -55,13 +53,13 @@ function BriefDownloads({ detail }: { detail: RunDetail }) {
 
 /** Role, location, outlook and status of a run, with brief downloads. */
 export function RunHeader({ detail }: { detail: RunDetail }) {
-  const { run, brief, request, stats } = detail;
+  const { run, brief, request, stats, summary } = detail;
+  const hasPostings = detail.postings.length > 0;
   // The rating is computed in code (stats.outlook); the brief repeats it.
   const outlook = stats?.outlook.rating ?? brief?.hiring_outlook.rating ?? null;
-  const role = brief?.role ?? request?.role ?? run.request_text;
-  // The backend labels a fallback brief's location "Kochi (India-wide postings used as a proxy)";
-  // the banner under the header says that already, so the title keeps just the place.
-  const location = (brief?.location ?? request?.location ?? null)?.replace(PROXY_LABEL, "") ?? null;
+  const role = brief?.role ?? summary.role ?? request?.role ?? run.request_text;
+  // The place first searched, never with a proxy label (brief.location carries one after the fallback).
+  const location = summary.searched_location ?? summary.location ?? request?.location ?? null;
   const market = [run.country?.toUpperCase(), run.currency].filter(Boolean).join(" · ");
 
   return (
@@ -80,8 +78,15 @@ export function RunHeader({ detail }: { detail: RunDetail }) {
             {location && <span className="text-muted-foreground">, {location}</span>}
           </h1>
           <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-            {outlook && <OutlookBadge rating={outlook} />}
-            {stats?.outlook.limited_data && <LimitedDataBadge />}
+            {/* With no postings at all (an unsupported country), an outlook rating would mean nothing. */}
+            {outlook && hasPostings && <OutlookBadge rating={outlook} />}
+            {stats?.outlook.limited_data && hasPostings && <LimitedDataBadge />}
+            {summary.country_fallback && (
+              <span className="inline-flex items-center gap-1 text-warning">
+                <Globe className="size-3.5" aria-hidden="true" />
+                Country-wide proxy
+              </span>
+            )}
             <RunStatusBadge status={run.status} />
             <span>&ldquo;{run.request_text}&rdquo;</span>
             {market && <span>· {market}</span>}

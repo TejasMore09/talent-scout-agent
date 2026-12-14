@@ -3,7 +3,9 @@
 /** The brief: summary, hiring outlook, insights with confidence and evidence counts, recommendations. */
 import { Briefcase, Calculator, FileText, Gauge, Lightbulb, Wallet } from "lucide-react";
 
+import { ConcentrationWarning } from "@/components/run/concentration-warning";
 import { EvidenceLink } from "@/components/run/evidence-link";
+import { FunnelLine } from "@/components/run/funnel-line";
 import { ConfidenceChip, LimitedDataBadge, OutlookBadge } from "@/components/run/status-badges";
 import { EmptyState } from "@/components/states";
 import { Badge } from "@/components/ui/badge";
@@ -31,7 +33,7 @@ function signalValue(key: OutlookSignal, outlook: Stats["outlook"]): string {
   const value = outlook.signals[key];
   if (value === null) return "n/a";
   if (key === "share_7d") return formatPercent(value);
-  if (key === "pay_spread") return value.toFixed(2);
+  if (key === "pay_spread") return `${value.toFixed(2)}x`;
   return String(value);
 }
 
@@ -101,6 +103,15 @@ function OutlookCard({ stats, briefReason }: { stats: Stats; briefReason: string
   );
 }
 
+/** Insights the backend writes in code, not the LLM, identified by the one fact each cites. */
+const CODE_WRITTEN_KEYS = new Set(["employer_concentration.share", "seniority.share_requested"]);
+
+/** The seniority insight can have no keys (no matching postings); it is then the last insight. */
+function isCodeWritten(insight: Insight, index: number, brief: MarketBrief, stats: Stats | null): boolean {
+  if (insight.evidence_keys.some((key) => CODE_WRITTEN_KEYS.has(key))) return true;
+  return Boolean(stats?.seniority) && insight.evidence_keys.length === 0 && index === brief.insights.length - 1;
+}
+
 /** One insight: the finding, its confidence (lowest of its facts) and a link to the postings behind it. */
 function InsightItem({ insight, computed }: { insight: Insight; computed: boolean }) {
   const facts = insight.evidence_keys.length;
@@ -112,7 +123,7 @@ function InsightItem({ insight, computed }: { insight: Insight; computed: boolea
           confidence={insight.confidence}
           reason={
             computed
-              ? "The confidence of the demand numbers this share is computed from"
+              ? "The confidence of the demand numbers this is computed from"
               : `The lowest confidence among the ${plural(facts, "fact")} this insight cites`
           }
         />
@@ -148,6 +159,7 @@ export function BriefTab({ brief, stats }: { brief: MarketBrief | null; stats: S
           </CardHeader>
           <CardContent className="space-y-4">
             <p className="text-base leading-relaxed">{brief.summary}</p>
+            {stats?.funnel && <FunnelLine funnel={stats.funnel} />}
             {!stats && (
               <div className="flex flex-col gap-2 rounded-lg border bg-muted/40 p-3 sm:flex-row sm:items-center">
                 <OutlookBadge rating={brief.hiring_outlook.rating} className="w-fit" />
@@ -164,6 +176,7 @@ export function BriefTab({ brief, stats }: { brief: MarketBrief | null; stats: S
             <Lightbulb className="size-4 text-muted-foreground" aria-hidden="true" />
             Insights
           </h2>
+          {stats && <ConcentrationWarning stats={stats} />}
           {brief.insights.length === 0 ? (
             <EmptyState title="No insights" description="The evidence was too thin to state findings." />
           ) : (
@@ -172,8 +185,7 @@ export function BriefTab({ brief, stats }: { brief: MarketBrief | null; stats: S
                 <InsightItem
                   key={insight.finding}
                   insight={insight}
-                  // When a seniority was asked for, the backend appends that insight last, written in code.
-                  computed={Boolean(stats?.seniority) && index === brief.insights.length - 1}
+                  computed={isCodeWritten(insight, index, brief, stats)}
                 />
               ))}
             </ul>
@@ -229,14 +241,18 @@ export function BriefTab({ brief, stats }: { brief: MarketBrief | null; stats: S
                 <ul className="flex flex-wrap gap-1.5">
                   {brief.recommendations.lead_skills.map((skill) => {
                     const index = stats?.skills.findIndex((entry) => entry.skill === skill) ?? -1;
-                    const count = index >= 0 ? stats?.skills[index].count : undefined;
+                    const entry = index >= 0 ? stats?.skills[index] : undefined;
                     return (
                       <li key={skill}>
-                        <Badge variant="secondary">
+                        <Badge variant="secondary" className="h-auto max-w-full flex-wrap justify-start whitespace-normal py-0.5 text-left">
                           {skill}
-                          {count !== undefined && (
-                            <EvidenceLink path={`skills.${index}.count`} metric={`the skill ${skill}`}>
-                              {count}
+                          {entry && (
+                            <EvidenceLink
+                              path={`skills.${index}.count`}
+                              metric={`the skill ${skill}`}
+                              className="font-normal text-muted-foreground"
+                            >
+                              {plural(entry.count, "posting")}, {plural(entry.employers, "employer")}
                             </EvidenceLink>
                           )}
                         </Badge>

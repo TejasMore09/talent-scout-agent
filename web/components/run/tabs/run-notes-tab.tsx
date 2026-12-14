@@ -2,6 +2,7 @@
 import type { ReactNode } from "react";
 import { AlertTriangle, Globe, MapPin, ShieldCheck } from "lucide-react";
 
+import { FunnelLine } from "@/components/run/funnel-line";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -174,6 +175,7 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
   const assumptions = [...new Set([...detail.assumptions, ...(brief?.run_notes.assumptions ?? [])])];
   const fetchLog = detail.fetch_log;
   const attemptCount = new Set(fetchLog.map((attempt) => attempt.attempt)).size;
+  const funnel = detail.stats?.funnel ?? null;
 
   return (
     <div className="grid gap-6 lg:grid-cols-2">
@@ -202,15 +204,16 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
         <dl className="grid grid-cols-3 gap-2 text-center sm:grid-cols-5">
           {[
             { label: "Fetch attempts", value: fetchLog.length > 0 ? attemptCount : brief?.run_notes.fetch_attempts },
+            // Counts come from stats.funnel; a run that stopped before the stats falls back to the fetch log.
             {
               label: "Fetched",
               value:
-                detail.stats?.postings_fetched ??
+                funnel?.fetched ??
                 (fetchLog.length > 0 ? fetchLog.reduce((sum, attempt) => sum + attempt.fetched, 0) : undefined),
             },
-            { label: "Relevant", value: detail.stats?.postings_relevant ?? brief?.run_notes.postings_relevant },
-            { label: "Overseas", value: detail.stats?.excluded_overseas },
-            { label: "Not relevant", value: detail.stats?.excluded_not_relevant },
+            { label: "Relevant", value: funnel?.relevant ?? brief?.run_notes.postings_relevant },
+            { label: "Overseas", value: funnel?.excluded_overseas },
+            { label: "Not relevant", value: funnel?.excluded_not_relevant },
           ].map((item) => (
             <div key={item.label} className="flex flex-col-reverse rounded-lg bg-muted/60 p-3">
               <dt className="text-xs text-muted-foreground">{item.label}</dt>
@@ -218,6 +221,7 @@ export function RunNotesTab({ detail }: { detail: RunDetail }) {
             </div>
           ))}
         </dl>
+        {funnel && <FunnelLine funnel={funnel} className="mt-3" />}
         {plan && (
           <dl className="mt-4 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
             <dt className="text-muted-foreground">Titles</dt>

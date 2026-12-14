@@ -47,6 +47,37 @@ function CountryFallbackBanner() {
   );
 }
 
+/** plan_search's error when Adzuna has no postings for the planned country: "… for country 'jp' …". */
+const UNSUPPORTED_COUNTRY = /no job postings for country '([a-z]{2})'/i;
+
+/**
+ * A run that completed with no postings at all (an unsupported country, or nothing found): a clear
+ * empty state instead of a brief full of zeros, then the run notes that say what happened.
+ */
+function NoPostingsRun({ detail }: { detail: RunDetail }) {
+  const unsupported = detail.errors.map((error) => UNSUPPORTED_COUNTRY.exec(error)).find(Boolean);
+  const place = [detail.summary.role, detail.summary.searched_location].filter(Boolean).join(" in ");
+  const country = (unsupported?.[1] ?? detail.plan?.country_code ?? "").toUpperCase();
+  return (
+    <div className="space-y-6">
+      <EmptyState
+        title={unsupported ? `Adzuna has no job postings for this country (${country})` : "No job postings found"}
+        description={
+          unsupported
+            ? `There's no market data for ${place || "this request"}: the job board this agent reads doesn't cover ${country}. Try a city in a supported country, such as the UK, the US, India, Australia or Germany.`
+            : `No postings matched ${place || "this request"}, even after broadening the search. Run notes show each search attempt.`
+        }
+        action={
+          <Button asChild size="sm">
+            <Link href="/">Start a new run</Link>
+          </Button>
+        }
+      />
+      <RunNotesTab detail={detail} />
+    </div>
+  );
+}
+
 function CompletedRun({ detail }: { detail: RunDetail }) {
   const [tab, setTab] = useState<TabValue>("brief");
   const [evidenceFilter, setEvidenceFilter] = useState<EvidenceFilter | null>(null);
@@ -81,7 +112,7 @@ function CompletedRun({ detail }: { detail: RunDetail }) {
                 {label}
                 {value === "evidence" && (
                   <span className="ml-0.5 text-xs text-muted-foreground tabular-nums">
-                    {detail.relevant_ids?.length ?? detail.postings.length}
+                    {detail.stats?.funnel?.relevant ?? detail.relevant_ids?.length ?? detail.postings.length}
                   </span>
                 )}
               </TabsTrigger>
@@ -154,7 +185,8 @@ export function RunDetailView({ runId }: { runId: string }) {
 
       {detail.summary.country_fallback && <CountryFallbackBanner />}
 
-      {run.status === "completed" && <CompletedRun detail={detail} />}
+      {run.status === "completed" &&
+        (detail.postings.length === 0 ? <NoPostingsRun detail={detail} /> : <CompletedRun detail={detail} />)}
 
       {run.status === "failed" && (
         <>

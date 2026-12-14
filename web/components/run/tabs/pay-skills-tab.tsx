@@ -4,13 +4,15 @@
  * Pay and skills: headline pay numbers, which salaries were used, the salary distribution,
  * top skills, employers and recency. Numbers with posting ids behind them are evidence links.
  */
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Info } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, LabelList, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
+import { ConcentrationWarning } from "@/components/run/concentration-warning";
 import { EvidenceLink, useShowEvidence } from "@/components/run/evidence-link";
 import { ConfidenceChip } from "@/components/run/status-badges";
 import { EmptyState } from "@/components/states";
+import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { PayPeriod, PayStats, Stats } from "@/lib/api/types";
 import { formatDate, formatMoney, formatPercent, plural } from "@/lib/format";
@@ -224,23 +226,45 @@ function SalaryDistribution({ stats }: { stats: Stats }) {
   );
 }
 
-/** stats.skills (top 10, from the batch analysis): a bar chart plus a list whose counts link to postings. */
+/** How the skills list is ordered: by distinct employers (the backend's ranking) or by postings. */
+type SkillSort = "employers" | "postings";
+
+const SKILL_SORTS: readonly { value: SkillSort; label: string }[] = [
+  { value: "employers", label: "By employers" },
+  { value: "postings", label: "By postings" },
+];
+
+/**
+ * stats.skills (top 10, concrete tools only): a bar chart plus a table whose numbers link to the
+ * postings. Ranked by employers by default, so one employer's many ads can't make the top skill.
+ */
 function TopSkills({ stats }: { stats: Stats }) {
   const showEvidence = useShowEvidence();
-  const data = stats.skills.map((skill, index) => ({
-    ...skill,
-    index,
-    label: `${skill.count} · ${formatPercent(skill.share)}`,
-  }));
-  const openSkill = (index: number): void => showEvidence?.(`skills.${index}.count`, `the skill ${data[index].skill}`);
+  const [sort, setSort] = useState<SkillSort>("employers");
+  // `index` keeps each skill's position in stats.skills: its evidence paths use it.
+  const data = stats.skills
+    .map((skill, index) => ({
+      ...skill,
+      index,
+      value: sort === "employers" ? skill.employers : skill.count,
+      label:
+        sort === "employers"
+          ? `${plural(skill.employers, "employer")} · ${skill.count}`
+          : `${skill.count} · ${formatPercent(skill.share)}`,
+    }))
+    .sort((a, b) => (sort === "employers" ? a.index - b.index : b.count - a.count || b.employers - a.employers));
+  const openSkill = (position: number): void => {
+    const skill = data[position];
+    showEvidence?.(`skills.${skill.index}.count`, `the skill ${skill.skill}`);
+  };
 
   return (
     <Card>
       <CardHeader>
         <CardTitle>Top skills</CardTitle>
         <CardDescription>
-          Relevant postings asking for each skill (counted once per posting), out of {stats.postings_relevant}. Skills
-          were read from{" "}
+          Concrete skills and tools asked for in the {stats.postings_relevant} relevant postings, each counted once per
+          posting. Skills were read from{" "}
           <EvidenceLink path="postings_with_skills" metric="the postings skills were read from">
             {plural(stats.postings_with_skills, "posting")}
           </EvidenceLink>
@@ -252,13 +276,26 @@ function TopSkills({ stats }: { stats: Stats }) {
       </CardHeader>
       <CardContent className="space-y-4">
         {data.length === 0 ? (
-          <EmptyState title="No skills found" description="The analysis read no skills from the relevant postings." />
+          <EmptyState title="No skills found" description="The analysis read no concrete skills from the relevant postings." />
         ) : (
           <>
+            <div role="group" aria-label="Sort skills" className="inline-flex rounded-lg border p-0.5">
+              {SKILL_SORTS.map((option) => (
+                <Button
+                  key={option.value}
+                  variant={sort === option.value ? "secondary" : "ghost"}
+                  size="sm"
+                  aria-pressed={sort === option.value}
+                  onClick={() => setSort(option.value)}
+                >
+                  {option.label}
+                </Button>
+              ))}
+            </div>
             {/* The chart is a visual aid; the table below carries the same data and the links. */}
             <div style={{ height: Math.max(data.length * 34, 120) }} aria-hidden="true">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={data} layout="vertical" margin={{ top: 0, right: 72, bottom: 0, left: 8 }}>
+                <BarChart data={data} layout="vertical" margin={{ top: 0, right: 96, bottom: 0, left: 8 }}>
                   <XAxis type="number" hide domain={[0, "dataMax"]} />
                   <YAxis
                     type="category"
@@ -271,15 +308,15 @@ function TopSkills({ stats }: { stats: Stats }) {
                   <Tooltip
                     cursor={{ fill: "var(--muted)" }}
                     contentStyle={tooltipStyle}
-                    formatter={(value) => [`${String(value)} postings`, "Asked for in"]}
+                    formatter={(value) => [String(value), sort === "employers" ? "Employers" : "Postings"]}
                   />
                   <Bar
-                    dataKey="count"
+                    dataKey="value"
                     fill="var(--chart-2)"
                     radius={[0, 4, 4, 0]}
                     barSize={18}
                     className="cursor-pointer"
-                    onClick={(_entry, index) => openSkill(index)}
+                    onClick={(_entry, position) => openSkill(position)}
                   >
                     <LabelList dataKey="label" position="right" fontSize={11} fill="var(--muted-foreground)" />
                   </Bar>
@@ -287,10 +324,13 @@ function TopSkills({ stats }: { stats: Stats }) {
               </ResponsiveContainer>
             </div>
             <table className="w-full text-sm">
-              <caption className="sr-only">Top skills with the number and share of relevant postings</caption>
+              <caption className="sr-only">
+                Top skills with the number of employers and relevant postings asking for each
+              </caption>
               <thead>
                 <tr className="border-b text-left text-xs text-muted-foreground">
                   <th scope="col" className="py-1.5 font-medium">Skill</th>
+                  <th scope="col" className="py-1.5 text-right font-medium">Employers</th>
                   <th scope="col" className="py-1.5 text-right font-medium">Postings</th>
                   <th scope="col" className="py-1.5 text-right font-medium">Share</th>
                 </tr>
@@ -299,6 +339,11 @@ function TopSkills({ stats }: { stats: Stats }) {
                 {data.map((skill) => (
                   <tr key={skill.skill} className="border-b last:border-0">
                     <th scope="row" className="py-1.5 text-left font-normal">{skill.skill}</th>
+                    <td className="py-1.5 text-right tabular-nums">
+                      <EvidenceLink path={`skills.${skill.index}.employers`} metric={`the employers asking for ${skill.skill}`}>
+                        {skill.employers}
+                      </EvidenceLink>
+                    </td>
                     <td className="py-1.5 text-right tabular-nums">
                       <EvidenceLink path={`skills.${skill.index}.count`} metric={`the skill ${skill.skill}`}>
                         {skill.count}
@@ -423,7 +468,7 @@ export function PaySkillsTab({ stats }: { stats: Stats | null }) {
         <KpiTile
           label="Middle half (P25–P75)"
           value={pay.p25 !== null && pay.p75 !== null ? `${money(pay.p25)}–${money(pay.p75)}` : "n/a"}
-          detail={pay.spread !== null ? `P75 is ${pay.spread.toFixed(2)}× P25` : undefined}
+          detail={pay.spread !== null ? `P75 is ${pay.spread.toFixed(2)}x P25` : undefined}
         />
         <KpiTile
           label="Salaries used"
@@ -441,7 +486,11 @@ export function PaySkillsTab({ stats }: { stats: Stats | null }) {
               {stats.postings_relevant}
             </EvidenceLink>
           }
-          detail={`Of ${stats.postings_fetched} fetched`}
+          detail={
+            stats.funnel
+              ? `Of ${stats.funnel.after_title_filter} after the title filter (${stats.funnel.fetched} fetched)`
+              : `Of ${stats.postings_fetched} fetched`
+          }
         />
       </dl>
 
@@ -453,6 +502,8 @@ export function PaySkillsTab({ stats }: { stats: Stats | null }) {
           <PayBreakdown stats={stats} />
         </div>
       </div>
+
+      <ConcentrationWarning stats={stats} />
 
       <div className="grid gap-6 lg:grid-cols-2">
         <TopSkills stats={stats} />
